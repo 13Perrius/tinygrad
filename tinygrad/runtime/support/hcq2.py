@@ -44,7 +44,8 @@ def unwrap_view(v:UOp) -> tuple[UOp, int]: # look through views to (base, byte o
 def unwrap_lane(v:UOp) -> tuple[UOp, int|None, int]: # look through views and a lane select to (base, lane, byte offset)
   sel, off = unwrap_view(v)
   if sel.op is not Ops.MSELECT: return sel, None, off
-  return (inner:=unwrap_view(sel.src[0]))[0], sel.arg, off + inner[1]
+  if (s:=sel.src[0]).op is Ops.MSTACK: return (inner:=unwrap_view(s.src[sel.arg]))[0], None, off + inner[1]
+  return (inner:=unwrap_view(s))[0], sel.arg, off + inner[1]
 
 # **** commands
 
