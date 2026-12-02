@@ -236,13 +236,12 @@ def fold_where_closure(cond:UOp, t:UOp, f:UOp) -> UOp|None:
   nt, nf = t.substitute({cond: cond.const_like(True)}), f.substitute({cond: cond.const_like(False)})
   return None if nt is t and nf is f else cond.where(nt, nf)
 
-def remove_dead_end(e:UOp, n:UOp) -> UOp|None:
+def remove_dead_end(e:UOp, a:UOp) -> UOp|None:
   # An END can be removed if it solely ends unused ranges.
-  if n.op is Ops.NOOP: return n
-  ended, deps = e.src[1:], n.src[1:]
+  ended, deps = e.src[1:], a.src[1:]
   if any(r in ended for s in deps for r in s.ranges if r is not s): return None
   # src[0] of the AFTER is a NOOP, so nothing is ordered relative to a RANGE in its src.
-  return n.src[0].after(*[s for s in deps if s.op is not Ops.RANGE])
+  return a.src[0].after(*[s for s in deps if s.op is not Ops.RANGE])
 
 symbolic = symbolic_simple+commutative+PatternMatcher([
   # ** boolean algebra **
@@ -337,7 +336,8 @@ symbolic = symbolic_simple+commutative+PatternMatcher([
   (UPat(Ops.AFTER, name="x"), lambda x: x.replace(src=(x.src[0],)+
     tuple(dedup(flatten([(y,) if y.op in GroupOp.Effect|{Ops.RANGE, Ops.END, Ops.BACKEDGE, Ops.LINEAR, Ops.STAGE, Ops.LOAD}
                         else (UOp(Ops.NOOP).after(y.src[0]).end(*y.src[1:]),) if y.op is Ops.REDUCE else y.src for y in x.src[1:]]))))),
-  (UPat.any(UPat(Ops.NOOP, name="n"), UPat(Ops.NOOP).after(name="n", allow_any_len=True)).end(name="e", allow_any_len=True), remove_dead_end),
+  (UPat(Ops.NOOP, name="n").end(allow_any_len=True), lambda n: n),
+  (UPat(Ops.NOOP).after(name="a", allow_any_len=True).end(name="e", allow_any_len=True), remove_dead_end),
   # after/end with 1 src is just src[0]
   (UPat((Ops.AFTER, Ops.END), src=(UPat.var("s"),)), lambda s: s),
   # the rules above key on bare CONSTs, so a redundantly committed const has to be uncast in the same fixpoint
