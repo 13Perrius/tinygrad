@@ -119,7 +119,7 @@ pm_remove_stage = PatternMatcher([
   # remove reindexing with cost function
   (UPat.var("src").f(Ops.STAGE, allow_any_len=True, name="buf").f(Ops.INDEX, allow_any_len=True, name="idx"), remove_stage),
   # STORE to self is NOOP
-  (UPat.var("x").store(UPat.var("x")), lambda x: UOp(Ops.NOOP)),
+  (UPat.var("x").store(UPat.var("x")), lambda x: UOp(Ops.NOOP).after(*x.src)),
 ])
 
 def strip_zero_offset_shrink(x:UOp) -> UOp:

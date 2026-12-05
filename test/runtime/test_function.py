@@ -278,6 +278,17 @@ class TestFunction(unittest.TestCase):
         np.testing.assert_equal(f(buf, x, v.bind(sp)).numpy(), expected)
         np.testing.assert_equal(buf.numpy(), expected)
 
+  def test_self_store(self):
+    @function
+    def f(x:UOp, y:UOp, z:UOp) -> Tensor:
+      a = y.after(x.store(3))
+      b = z.after(a[0].store(a[0]))
+      return Tensor(b+4)
+
+    x, y, z = [Tensor.zeros((8,)).realize().uop for _ in range(3)]
+    f(x, y, z).realize()
+    np.testing.assert_equal(Tensor(x).numpy(), [3]*8)
+
   @unittest.expectedFailure
   def test_assign_slice(self):
     @function
