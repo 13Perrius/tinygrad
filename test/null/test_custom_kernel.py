@@ -1,6 +1,7 @@
-import unittest
+import unittest, functools
 from tinygrad import Tensor, UOp, GlobalCounters, Device
 from tinygrad.uop.ops import KernelInfo, AxisType, Ops
+from tinygrad.codegen import full_rewrite_to_sink
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.dtype import AddrSpace, dtypes
@@ -174,6 +175,34 @@ class TestCustomKernel(unittest.TestCase):
       prg = call.src[0]
       if prg.op is not Ops.PROGRAM: continue
       self.assertTrue(len(prg.arg.globals) > 0, f"empty kernel compiled (no globals): name={prg.src[0].arg.name}")
+
+  def test_self_store_no_dead_end(self):
+    def kernel(x:UOp, y:UOp) -> UOp:
+      r = UOp.range(x.numel(), 0, AxisType.LOOP)
+      a = y.after(y.index(r).store(y.index(r)).end(r))
+      store = x.index(0).store(a.index(0)+4)
+      return store.sink(arg=KernelInfo())
+    x, y = [Tensor.ones((9,)).realize().uop for _ in range(2)]
+    body = UOp.custom_kernel(x, y, fxn=kernel)[0].src[1].body
+    ast = full_rewrite_to_sink(body, ren=Device[Device.DEFAULT].renderer, optimize=False)
+    self.assertTrue(not any(u.op is Ops.END for u in ast.toposort()))
+
+  def test_self_store_effect_no_dead_end(self):
+    def kernel(x:UOp, y:UOp, z:UOp, consume:bool) -> UOp:
+      r0, r1 = [UOp.range(x.numel(), i, AxisType.LOOP) for i in range(2)]
+      i = r0 if consume else r1
+      a = x.after(x.index(i).store(y.index(i)+3))
+      b = y.after(r0, a)
+      c = z.after(b.index(r0).store(b.index(r0)).end(r0))
+      store = c.index(0).store(c.index(0)+4)
+      return store.end(r1).sink(arg=KernelInfo())
+    x, y, z = [Tensor.ones((9,)).realize().uop for _ in range(3)]
+    for consume in (False, True):
+      body = UOp.custom_kernel(x, y, z, fxn=functools.partial(kernel, consume=consume))[0].src[1].body
+      ast = full_rewrite_to_sink(body, ren=Device[Device.DEFAULT].renderer, optimize=False)
+      with self.subTest(consume=consume):
+        # If r0 is consumed in a, the END that binds r0 is live.  Thus, the AST contains 2 ENDs in total (one for r0 and one for r1).
+        self.assertTrue(sum(1 for u in ast.toposort() if u.op is Ops.END) == 1+consume)
 
 class TestUOpReduce(unittest.TestCase):
   def test_uop_sum_keepdim(self):
