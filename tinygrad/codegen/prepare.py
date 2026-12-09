@@ -37,8 +37,7 @@ def forward_call_outputs(sink:UOp) -> UOp:
   return UOp.sink(*items).substitute(placed, walk=True)
 
 def walk_mop(u:UOp):
-  if u.op in GroupOp.Movement or u.op in {Ops.INDEX, Ops.UNSHARD, Ops.BITCAST}: return walk_mop(u.src[0])
-  if u.op is Ops.AFTER and (b:=walk_mop(u.src[0])) is not u.src[0]: return b.after(*u.src[1:])
+  while u in GroupOp.Movement|{Ops.INDEX,Ops.UNSHARD,Ops.BITCAST}: u = u.src[0]
   return u
 
 def strip_zero_offset_shrink(x:UOp) -> UOp:
@@ -253,8 +252,8 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
   (UPat(Ops.CALL, name="x"), lambda x: x.replace(src=(x.body, *[strip_zero_offset_shrink(s) for s in x.src_without_body]))),
 
   # remove movement ops from SINK/AFTER. TODO: should be generic
-  (UPat(Ops.SINK, name="s"), lambda s: s.replace(src=tuple(walk_mop(u) for u in s.src if u.op is not Ops.NOOP))),
-  (UPat(Ops.AFTER, name="s"), lambda s: s.replace(src=(s.src[0],)+tuple(walk_mop(u) for u in s.src[1:] if u.op is not Ops.NOOP))),
+  (UPat(Ops.SINK, name="x"), lambda x: x.replace(src=tuple(map(walk_mop, x.src)))),
+  (UPat(Ops.AFTER, name="x"), lambda x: x.replace(src=(x.src[0], *map(walk_mop, x.src[1:])))),
 ])
 
 @rewrite_group(new_ctx=False)
