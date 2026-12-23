@@ -40,8 +40,8 @@ def export_call(ctx:ExportCtx, c:UOp) -> UOp:
   c = c.replace(src=(graph_rewrite(c.body, pm_export, ExportCtx(ctx.externs, calls=ctx.calls), bottom_up=True, name="export call body"),)+c.src[1:])
   # what it reads from the enclosing scope, the EXTERNs, the free Variables and a kernel's device number, are its args. nested calls are done
   kernel = isinstance(c.body.arg, KernelInfo)
-  return ctx.calls.setdefault(key, c.lift_args([u for u in c.body.toposort() if u.op is Ops.EXTERN or (u.is_variable and u.arg.slot == -1) or
-                                                (kernel and u.op is Ops.RANGE and u.axis_type is AxisType.DEVICE)]))
+  return ctx.calls.setdefault(key, c.lift_args({u for u in c.body.toposort() if u.op is Ops.EXTERN or (u.is_variable and u.arg.slot == -1) or
+                                                (kernel and u.op is Ops.RANGE and u.axis_type is AxisType.DEVICE)}))
 
 pm_export: PatternMatcher = PatternMatcher([
   (UPat((Ops.BUFFER, Ops.PARAM), name="x"), to_extern),

@@ -603,9 +603,7 @@ def create_schedule(sched_sink:UOp) -> UOp:
     linearized: list[UOp] = []
     while len(queue):
       rk = queue.popleft()
-      if rk.op is Ops.CALL:
-        buf_uops = tuple(_unwrap_src(s).buf_uop for s in rk.src[1:])
-        linearized.append(rk.replace(src=(rk.body, *buf_uops)))
+      if rk.op is Ops.CALL: linearized.append(rk)
       for x in children.get(rk, []):
         in_degree[x] -= 1
         if in_degree[x] == 0: queue.append(x)
@@ -726,12 +724,8 @@ pm_contiguous_views = PatternMatcher([
 @rewrite_group(lambda fn,ret,**_: f"Schedule {len(fn.src)} -> {len(ret.src)}")
 def create_linear(fn:UOp) -> UOp:
   """an exported function (no runtime state) to the LINEAR of calls that runs it, on its EXTERNs, view args and ALLOCs"""
-  # a contiguous view of storage is a different buffer: it's an input of the scheduled function, the call arg is the view
-  views: dict[UOp, int] = {}
-  written = {u.src[0].storage_base for u in fn.backward_slice if u.op is Ops.STORE}
-  fn = graph_rewrite(fn, pm_contiguous_views, ctx=(views, written), name="contiguous views")
-  fn = fn.substitute({v:v.param_like(i) for v,i in views.items()}, walk=True, name="views to params")
-  linear_call = graph_rewrite(fn.call(*views, precompile=True), pm_schedule, name="schedule to linear", enter_calls=True)
+  call = fn.parametricize(fn.ranges).call(*fn.ranges, precompile=True).end(*fn.ranges)
+  linear_call = graph_rewrite(call, pm_schedule, name="schedule to linear", enter_calls=True)
 
   # this recursively resolves the linear_call, storage stays unbound until link
   linear = graph_rewrite(linear_call, pm_resolve_linear_call, name="resolve linear call")

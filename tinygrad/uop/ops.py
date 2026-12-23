@@ -1245,14 +1245,12 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # an external C call is a CALL on a NATIVE body stating the (possibly void) return dtype, the callee
     # (a function pointer) in source, rendered as an indirect call
     return UOp(Ops.CALL, src=(self,)+srcs, arg=CallInfo(grad_fxn, precompile, precompile_backward, inline, hcq))
-  def lift_args(self, free:list[UOp]) -> UOp:
-    """the CALL's body reads these from the enclosing scope: each becomes a PARAM at a new slot and its value an arg after the others.
-    the value of a DEVICE range is the device number, bound per device at launch"""
-    free = dedup(free)
-    args = [UOp.variable("_device_num", 0, u.vmax, u.dtype) if u.op is Ops.RANGE else u for u in free]
-    params = {u:a.param_like(len(self.src)-1+i) for i,(u,a) in enumerate(zip(free, args))}
-    return self.replace(src=(self.body.substitute(params, walk=True), *self.src[1:], *args))
-
+  def parametricize(self, targets:set[UOp], start:int=0) -> UOp:
+    params = {u:u.param_like(start+i) for i,u in enumerate(targets)}
+    return self.substitute(params, walk=True)
+  def lift_args(self, free:set[UOp]) -> UOp:
+    """the CALL's body reads these from the enclosing scope: each becomes a PARAM at a new slot and its value an arg after the others."""
+    return self.replace(src=(self.body.parametricize(free, start=len(self.src)-1), *self.src[1:], *free))
   @staticmethod
   def call_with_outputs(values:tuple[UOp, ...], *srcs:UOp, grad_fxn:Callable|None=None,
                         precompile:bool=False, precompile_backward:bool=False,
