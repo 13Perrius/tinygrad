@@ -1,7 +1,7 @@
 import functools, time
 from typing import TypeVar, Callable, overload
 from tinygrad.helpers import Context, dedup, getenv, DEBUG
-from tinygrad.uop.ops import UOp, Ops, GroupOp, graph_rewrite, PatternMatcher, UPat
+from tinygrad.uop.ops import UOp, Ops, GroupOp, graph_rewrite, PatternMatcher, UPat, OPAQUE_CALL_BODIES
 from tinygrad.tensor import Tensor
 from tinygrad.nn.state import get_state_dict
 
@@ -55,9 +55,8 @@ def function(fxn=None, *, precompile:bool=False, precompile_backward:bool=False,
       ret = fxn(*args, **kwargs)
       # a CALL must be a closed term, so open ranges are lifted out of the computation
       call_uops.extend(ret.uop.ranges)
-    if isinstance(ret, Tensor):
-      uret = ret.uop
-    elif isinstance(ret, tuple) and all(isinstance(x, Tensor) for x in ret):
+    if isinstance(ret, Tensor): ret = (ret,)
+    if isinstance(ret, tuple) and all(isinstance(x, Tensor) for x in ret):
       uret = UOp.sink(*[x.uop for x in ret])
     else:
       raise RuntimeError(f"function return type {type(ret)} not supported")
@@ -75,11 +74,12 @@ def function(fxn=None, *, precompile:bool=False, precompile_backward:bool=False,
         buf_strs = '\n  '.join(f"{i}: dtype={b.dtype}, size={b.max_numel()}, device={b.device}" for i,b in enumerate(implicit_buffers))
         raise RuntimeError(f"function {name} has {len(implicit_buffers)} implicit buffer(s), but allow_implicit=False\n  {buf_strs}")
 
-    outs = UOp.call_with_outputs(uret.src if isinstance(ret, tuple) else (uret,), *call_uops, grad_fxn=grad_fxn,
-                                 precompile=precompile, precompile_backward=precompile_backward)
-
     if DEBUG >= 2:
       print(f"function {uret.key.hex()[:8]} in {(time.perf_counter()-st)*1000:8.2f} ms: {name}")
 
-    return tuple(Tensor(o) for o in outs) if isinstance(ret, tuple) else Tensor(outs[0])
+    if len(uret.src) == 1 and (body:=uret.src[0]).op in OPAQUE_CALL_BODIES:
+      return Tensor(body.call(*call_uops, precompile=precompile, precompile_backward=precompile_backward))
+    outs = UOp.call_with_outputs(uret.src, *call_uops, grad_fxn=grad_fxn,
+                               precompile=precompile, precompile_backward=precompile_backward)
+    return tuple(Tensor(o) for o in outs) if len(outs) > 1 else Tensor(outs[0])
   return call

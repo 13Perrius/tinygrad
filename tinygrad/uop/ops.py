@@ -1213,8 +1213,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return ret.view_as(shape)
   def param_like(self, slot:int, name:str|None=None):
     # Scalar arguments bind by slot; names and values stay at the call site, not in schedule cache keys.
-    if self.op in {Ops.PARAM, Ops.EXTERN} and self.addrspace is AddrSpace.ALU:
-      return self.replace(op=Ops.PARAM, arg=replace(self.arg, slot=slot, name=name, val=None))
+    if self.addrspace is AddrSpace.ALU: 
+      if self.op in {Ops.PARAM, Ops.EXTERN}: return self.replace(op=Ops.PARAM, arg=replace(self.arg, slot=slot, name=name, val=None))
+      return UOp.param(slot, self.dtype, (), self.device, name=name, vmin_vmax=(self.vmin, self.vmax))
     # multi-device values become a per-shard sized param wrapped in UNSHARD: the sharding lives in the graph, not the arg
     if isinstance(self.device, tuple) and self.axis is not None:
       return UOp.param(slot, self.dtype, prod(to_max_shape(self.shard_shape)), self.device, name=name).view_as(self.shard_shape, self.axis)
