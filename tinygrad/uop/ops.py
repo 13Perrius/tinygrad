@@ -1207,7 +1207,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     """create a PARAM: a single sint or 1-d shape gives a flat param of that size, a None shape gives a scalar param.
     src[0] stores the concrete max size for runtime-variable shapes, or the exact symbolic size expression for template shapes:
     a multi-dim shape is a RESHAPE on top of the flat param, a runtime-variable shape is a max-size param shrunk to the real shape"""
-    if dtype in dtypes.weaks: raise RuntimeError(f"cannot create param for weak dtype {dtype}")
     shape = (shape,) if isinstance(shape, (int, UOp)) else shape or ()
     ret = UOp(Ops.PARAM, src=(shape_to_shape_arg((ssimplify(prod(_sshape(shape))),) if shape else ()),),
               arg=ParamArg(slot, dtype, vmin_vmax, name, addrspace, device, volatile))
@@ -1285,7 +1284,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     rets = tuple(r for r, _ in outputs)
     body = UOp.sink(*[p.store(v) for v, (_, p) in zip(values, outputs)])
     out = iter(rets)
-    args = [next(out) if x is None else x.contiguous() if precompile else x for x in param_map]
+    args = [next(out) if x is None else x if precompile else x for x in param_map]
     call = body.call(*args, grad_fxn=grad_fxn, precompile=precompile, precompile_backward=precompile_backward)
     return tuple(r.after(call) for r in rets)
 

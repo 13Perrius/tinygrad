@@ -53,6 +53,8 @@ def function(fxn=None, *, precompile:bool=False, precompile_backward:bool=False,
     alloc_start = next(UOp.unique_num)
     with Context(ALLOW_DEVICE_USAGE=getenv("DEVICE_IN_FUNCTION_BUG", 0)):
       ret = fxn(*args, **kwargs)
+      # a CALL must be a closed term, so open ranges are lifted out of the computation
+      call_uops.extend(ret.uop.ranges)
     if isinstance(ret, Tensor):
       uret = ret.uop
     elif isinstance(ret, tuple) and all(isinstance(x, Tensor) for x in ret):
