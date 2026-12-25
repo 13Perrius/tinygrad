@@ -1201,7 +1201,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def param_like(self, slot:int) -> UOp:
     kwargs = {'shape':self.shape, 'dtype':self.dtype, 'slot':slot, 'device':self.device, 'addrspace':self.addrspace}
     if self.addrspace is AddrSpace.ALU: kwargs |= {'vmin_vmax':(self.vmin, self.vmax)}
-    if self.op in GroupOp.Defines: kwargs |= {'vmin_vmax':self.arg.vmin_vmax, 'volatile':self.arg.volatile, 'name':self.arg.name}
+    if (storage:=self.buf_uop).op in GroupOp.Defines: kwargs |= {'volatile':storage.arg.volatile} # A PARAM that binds a volatile uop is also volatile.
     return UOp.param(**kwargs)
 
   @staticmethod
