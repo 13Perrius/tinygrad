@@ -4,7 +4,7 @@ import sys, time, functools, itertools, math, operator, hashlib, os, types, pick
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 from tinygrad.uop import Ops, GroupOp
-from tinygrad.dtype import ConstType, dtypes, DType, DTypeLike, truncate, least_upper_dtype, least_upper_float, Invalid, AddrSpace, strong_dtype
+from tinygrad.dtype import ConstType, dtypes, DType, DTypeLike, truncate, least_upper_dtype, least_upper_float, Invalid, AddrSpace
 from tinygrad.dtype import PyConst, InvalidType, bitcast
 from tinygrad.helpers import ContextVar, all_int, prod, getenv, all_same, Context, partition, temp, unwrap, T, argfix, flatten
 from tinygrad.helpers import PROFILE, dedup, cdiv, cmod, floordiv, floormod, diskcache_put, to_function_name, cpu_profile, TracingKey
@@ -91,9 +91,6 @@ def srender(x:sint) -> str: return x.render() if isinstance(x, UOp) else str(x)
 def _align_left(*shapes:tuple[sint, ...]) -> tuple[tuple[sint, ...], ...]:
   max_dim = max(len(s) for s in shapes)
   return tuple((1,)*(max_dim-len(s))+s for s in shapes)
-def to_max_shape(shape:tuple[sint, ...]) -> tuple[int, ...]: return tuple(int(x.vmax) if isinstance(x, UOp) else x for x in shape)
-def _sshape(shape:tuple[sint, ...]) -> tuple[sint, ...]:
-  return tuple(int(x.vmax) if isinstance(x, UOp) and x.variables() else x for x in shape)
 def _broadcast_shape(*shapes:tuple[sint, ...]) -> tuple[sint, ...]:
   if all_same(shapes): return shapes[0]
   # per right-aligned dim: sizes of 1 broadcast to the others, which must all agree
@@ -120,22 +117,22 @@ def multirange_str(rngs:Iterable[UOp], color=False, pad=None) -> str:
   if pad is not None: ret += " " * (pad-ansilen(ret))
   return ret
 
-def shape_to_shape_arg(arg:tuple[sint, ...]) -> UOp:
-  src = tuple(UOp.const(x) for x in arg)
-  for x in src:
-    if not dtypes.is_int(x.dtype): raise RuntimeError(f"shape must be int, got {x.dtype} in {arg}")
-  return src[0] if len(src) == 1 else UOp(Ops.STACK, src=src)
-
 def promo_dtype(src:tuple[UOp,...]) -> DType:
   dts = [x.dtype for x in src]
   return dts[0] if all_same(dts) else least_upper_dtype(*dts)
+
+def sshape(shape:tuple[sint, ...]) -> tuple[sint, ...]: return tuple(ssimplify(sz) for sz in shape)
+
+def max_shape(shape:tuple[sint, ...]) -> tuple[sint, ...]: return tuple(sz.vmax if isinstance(sz, UOp) else sz for sz in shape)
+
+def storage_shape(shape:tuple[sint, ...]) -> tuple[sint, ...]: return (prod(max_shape(sshape(shape))),)
 
 def dtype_from_uop(op:Ops, src:tuple[UOp,...], arg:Any) -> DType:
   # here are the dtype production rules, total over all Ops
   if op in GroupOp.PassthroughDType: return src[0].dtype
   if op in GroupOp.PromoteDType: return promo_dtype(src)
   match op:
-    case Ops.STORE | Ops.LINEAR | Ops.SINK | Ops.PROGRAM | Ops.SOURCE | \
+    case Ops.DEVICE | Ops.STORE | Ops.LINEAR | Ops.SINK | Ops.PROGRAM | Ops.SOURCE | \
          Ops.BACKEDGE | Ops.BARRIER | Ops.IF | Ops.ENDIF | Ops.NOOP | \
          Ops.REWRITE_ERROR | Ops.PYLITERAL:
       # always void
@@ -356,14 +353,11 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       case Ops.RANGE | Ops.SPECIAL: return ()
       case Ops.BINARY: return (len(self.arg),)
       case Ops.BUFFER | Ops.ALLOC | Ops.EXTERN | Ops.PARAM | Ops.REFPARAM:
-        assert len(self.src[0].as_shape) <= 1
         if (img:=self.arg.image) is not None: return (img[0], img[1], 4)
-        return self.src[0].as_shape
+        return self.device.shape+self.shard.as_shape
+      case Ops.DEVICE: return self.src[0].as_shape
       case Ops.PYLITERAL: return None
-      case Ops.STAGE:
-        # STAGE adds its range extents to the front, opposite of INDEX
-        return tuple([int(r.vmax+1) for r in self.src[1:]])+self.src[0].shape
-
+      case Ops.STAGE: return tuple(r.vmax+1 for r in self.src[1:])+self.src[0].shape
       case Ops.WMMA:
         wmma_b = _broadcast_shape(self.src[0].shape[:-1], self.src[1].shape[:-1], self.src[2].shape[:-1])
         return wmma_b + (self.src[2].shape[-1],)
@@ -431,7 +425,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return tuple(x//dcount if i == self.axis else x for i,x in enumerate(self.shape))
 
   @property
-  def max_shard_shape(self) -> tuple[int, ...]: return to_max_shape(self.shard_shape)
+  def max_shard_shape(self) -> tuple[int, ...]: return max_shape(self.shard_shape)
 
   @functools.cached_property
   def ended_ranges(self) -> tuple[UOp, ...]:
@@ -715,10 +709,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.shape[axis] % dcount != 0: raise RuntimeError(f"multi axis uneven: {self.shape[axis]=} {axis=} {dcount=}")
     sz = self.shape[axis] // dcount
     return self.shrink(tuple((0,s) if i != axis else (rng*sz,rng*sz+sz) for i,s in enumerate(self.shape)))
-  def shard(self, devices:tuple[str, ...], axis:int|None=None) -> UOp:
-    copied = self.copy_to_device(devices)
-    return copied if axis is None else copied._shard(axis, UOp.range(len(devices), 0, AxisType.DEVICE)).unshard(axis)
-
   def copy_to_device(self, device:str|tuple[str, ...]):
     if is_disk_device(device):
       raise RuntimeError("COPY to DISK is not allowed; use STORE to an explicit disk buffer")
@@ -783,7 +773,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
         dtype = dtype_from_uop(Ops.STACK, srcs, None)
         return UOp(Ops.STACK, src=tuple(u if u.base.is_invalid else u.ccast(dtype) for u in srcs))
       case _: raise RuntimeError(f"{op} is not a MovementOp")
-    usrcs = [shape_to_shape_arg(arg) for arg in src_args]
+    usrcs = [UOp.from_shape(arg) for arg in src_args]
     ret = UOp(op, src=(self,)+UOp.sink(*usrcs).simplify().src)
     return self if op is not Ops.PERMUTE and ret.shape == self.shape and (op in {Ops.RESHAPE, Ops.EXPAND} or all(o == 0 for o,_ in ret.marg)) else ret
 
@@ -801,7 +791,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @staticmethod
   def _buffer(size:int, dtype:DType, slot:int, addrspace=AddrSpace.GLOBAL, device=None, buffer:Buffer|MultiBuffer|None=None,
               name:str|None=None) -> UOp:
-    return UOp(Ops.BUFFER, src=(shape_to_shape_arg((size,)),)+UOp.device_range_src(device),
+    return UOp(Ops.BUFFER, src=(UOp.from_shape((size,)),)+UOp.device_range_src(device),
                arg=ParamArg(slot, dtype, addrspace=addrspace, device=device, buffer=buffer, name=name))
   @staticmethod
   def new_buffer(device:str|tuple[str, ...], size:int, dtype:DType, num=None):
@@ -845,20 +835,22 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return ret.after(ret.store(src.cast(ret.dtype)))
   @recursive_property
   def device(self) -> str|tuple[str, ...]|None:
-    if self.op is Ops.PARAM: return self.arg.device
+    if self.op in GroupOp.Defines: return self.src[0]
+    if self.op is Ops.DEVICE: return self
     if self.op is Ops.STAGE: return self.src[0].device if self.arg is None else self.arg.device
     if self.op is Ops.AFTER: return self.src[0].device
     if self.op is Ops.MSELECT:
       assert isinstance(self.src[0].device, tuple), f"mselect must be on tuple device, getting {self.src[0].device}"
       return self.src[0].device[self.arg]
     if self.op is Ops.MSTACK: return tuple(x.device for x in self.src)
-    if self.op in {Ops.BUFFER, Ops.ALLOC, Ops.EXTERN}: return self.arg.device
     if self.op is Ops.COPY: return self.arg
     if self.op is Ops.ALLREDUCE: return self.arg[1]
     if self.op is Ops.CALL and self.body.op is Ops.STORE: return self.src[2].device # a copy pushes from its src
     for x in self.src:
       if x.device is not None: return x.device
     return None
+  @property
+  def shard(self) -> UOp|None: return self.src[1] if self.op in GroupOp.Defines else None
   @property
   def is_virtual(self) -> bool:
     # NOTE: no device means no place to store, weak means no width to store. neither can back a buffer as-is
@@ -1169,63 +1161,48 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   # *** uop high level syntactic sugar ***
 
   @staticmethod
-  def alloc(shape:tuple[sint, ...], dtype:DType, slot:int|None=None, addrspace=AddrSpace.GLOBAL, device=None, axis:int|None=None,
+  def from_shape(shape:tuple[sint, ...]) -> UOp:
+    src = tuple(UOp.const(x) for x in shape)
+    for x in src:
+      if not dtypes.is_int(x.dtype): raise RuntimeError(f"shape must be int, got {x.dtype} in {shape}")
+    return src[0] if len(src) == 1 else UOp(Ops.STACK, src=src)
+
+  @staticmethod
+  def mesh(shape:tuple[sint, ...], arg) -> UOp: return UOp(Ops.DEVICE, src=(UOp.from_shape(shape),), arg=arg)
+
+  def view_as(self:UOp, shape:tuple[sint, ...]) -> UOp:
+    """view flat storage as the given (possibly symbolic) shape"""
+    ret = self.reshape(max_shape(shape))
+    return ret.shrink_to(shape) if ret.shape != shape else ret
+
+  @staticmethod
+  def alloc(shape:tuple[sint, ...], dtype:DType, slot:int|None = None, device=None, addrspace:AddrSpace=AddrSpace.GLOBAL,
             spec:BufferSpec|None=None, bind_on_realize:bool=False, name:str|None=None):
-    ret = UOp(Ops.ALLOC, src=(shape_to_shape_arg((ssimplify(prod(_sshape(shape))),)),)+UOp.device_range_src(device),
-              arg=ParamArg(next(UOp.unique_num) if slot is None else slot, strong_dtype(dtype),
-                           addrspace=addrspace, device=device, spec=spec, bind_on_realize=bind_on_realize, name=name))
-    return ret.reshape(()) if not shape else ret.view_as(shape, axis)
-  @staticmethod
-  def extern(shape:tuple[int, ...], dtype:DType, device, name:str):
-    if not shape: return UOp(Ops.EXTERN, src=(UOp(Ops.STACK),), arg=ParamArg(0, dtype, (dtype.min, dtype.max), name, AddrSpace.ALU))
-    return UOp.alloc(shape, dtype, 0, device=device, name=name).replace(op=Ops.EXTERN)
-  def as_extern(self, slot:int) -> UOp: return self.replace(op=Ops.EXTERN, arg=replace(self.arg, slot=slot, buffer=None, name=None, val=None))
-  def alloc_like(self, slot:int|None=None, addrspace=AddrSpace.GLOBAL): return UOp.alloc(self.max_shard_shape, self.dtype, slot, addrspace)
+    if dtype in dtypes.weaks: raise RuntimeError(f"cannot create param for weak dtype {dtype}")
+    device = device if isinstance(device, UOp) else UOp.mesh(shape=(), arg=device)
+    shard = UOp.from_shape(storage_shape(shape[device.ndim:]))
+    arg = ParamArg(next(UOp.unique_num) if slot is None else slot, dtype, addrspace=addrspace, spec=spec, bind_on_realize=bind_on_realize, name=name)
+    return UOp(Ops.ALLOC, src=(device, shard), arg=arg).view_as(shape)
 
   @staticmethod
-  def placeholder(shape:tuple[int, ...], dtype:DType, slot:int|None=None, addrspace=AddrSpace.GLOBAL, name:str|None=None):
-    dtype = strong_dtype(dtype)  # storage is never weak: a placeholder commits the width of what's put in it
-    if slot is None: slot = next(UOp.unique_num)
-    if addrspace is AddrSpace.GLOBAL:
-      ret = UOp.param(slot, dtype, prod(shape), name=name)
-    else:
-      assert addrspace in (AddrSpace.LOCAL, AddrSpace.REG)
-      ret = UOp._buffer(prod(shape), dtype, slot, addrspace=addrspace, name=name)
-    if len(shape) > 1: ret = ret.reshape(shape)
-    return ret
-  def placeholder_like(self, slot:int):
-    assert all_int(self.shape), "no placeholder-like on symbolic shape"
-    return UOp.placeholder(self.max_shard_shape, self.dtype, slot)
+  def param(shape:tuple[sint, ...], dtype:DType, slot:int, device=None, addrspace=AddrSpace.GLOBAL,
+            extern:bool=False, vmin_vmax:tuple[PyConst, PyConst]|None=None, volatile:bool=False, name:str|None=None):
+    device = device if isinstance(device, UOp) else UOp.mesh(shape=(), arg=device)
+    shard = UOp.from_shape(storage_shape(shape[device.ndim:]))
+    arg = ParamArg(next(UOp.unique_num) if slot is None else slot, dtype, addrspace=addrspace, vmin_vmax=vmin_vmax, volatile=volatile, name=name)
+    op = Ops.EXTERN if extern else Ops.PARAM
+    return UOp(op, src=(device, shard), arg=arg).view_as(shape)
 
-  # set is store+end+after
-  def set(self:UOp, val:UOp|ConstType, end:UOp|tuple[UOp, ...]|list[UOp]=()) -> UOp:
-    return self.src[0].after(self.store(val).end(*argfix(end)))
+  extern = staticmethod(functools.partial(param, extern=True))
+
+  def param_like(self, slot:int) -> UOp:
+    kwargs = {'shape':self.shape, 'dtype':self.dtype, 'slot':slot, 'device':self.device, 'addrspace':self.addrspace}
+    if self.addrspace is AddrSpace.ALU: kwargs |= {'vmin_vmax':(self.vmin, self.vmax)}
+    if self.op in GroupOp.Defines: kwargs |= {'vmin_vmax':self.arg.vmin_vmax, 'volatile':self.arg.volatile, 'name':self.arg.name}
+    return UOp.param(**kwargs)
 
   @staticmethod
-  def param(slot:int, dtype:DType, shape:tuple[sint, ...]|sint|None=None, device=None, vmin_vmax:tuple[PyConst, PyConst]|None=None,
-            name=None, addrspace=AddrSpace.GLOBAL, volatile:bool=False):
-    """create a PARAM: a single sint or 1-d shape gives a flat param of that size, a None shape gives a scalar param.
-    src[0] stores the concrete max size for runtime-variable shapes, or the exact symbolic size expression for template shapes:
-    a multi-dim shape is a RESHAPE on top of the flat param, a runtime-variable shape is a max-size param shrunk to the real shape"""
-    shape = (shape,) if isinstance(shape, (int, UOp)) else shape or ()
-    ret = UOp(Ops.PARAM, src=(shape_to_shape_arg((ssimplify(prod(_sshape(shape))),) if shape else ()),),
-              arg=ParamArg(slot, dtype, vmin_vmax, name, addrspace, device, volatile))
-    return ret.view_as(shape)
-  def param_like(self, slot:int, name:str|None=None):
-    # Scalar arguments bind by slot; names and values stay at the call site, not in schedule cache keys.
-    if self.addrspace is AddrSpace.ALU: 
-      if self.op in {Ops.PARAM, Ops.EXTERN}: return self.replace(op=Ops.PARAM, arg=replace(self.arg, slot=slot, name=name, val=None))
-      return UOp.param(slot, self.dtype, (), self.device, name=name, vmin_vmax=(self.vmin, self.vmax))
-    # multi-device values become a per-shard sized param wrapped in UNSHARD: the sharding lives in the graph, not the arg
-    if isinstance(self.device, tuple) and self.axis is not None:
-      return UOp.param(slot, self.dtype, prod(to_max_shape(self.shard_shape)), self.device, name=name).view_as(self.shard_shape, self.axis)
-    return UOp.param(slot, self.dtype, self._shape, self.device, name=name)
-  def view_as(self:UOp, shape:tuple[sint, ...], axis:int|None=None) -> UOp:
-    """view flat storage as the given (possibly symbolic) shape, optionally sharded on axis, the UNSHARD gives back the multiplied shape"""
-    storage_shape = _sshape(shape := tuple(ssimplify(s) for s in shape))
-    ret = self.reshape(storage_shape) if shape else self
-    if tuple(storage_shape) != tuple(shape): ret = ret.shrink_to(shape)
-    return ret if axis is None else ret.unshard(axis)
+  def placeholder(*args, **kwargs): pass
 
   @staticmethod
   def native(code:Any, src:UOp|None=None, shape:tuple[sint, ...]|None=None, dtype:DType|None=None, fmt:bool=False) -> UOp:

@@ -18,6 +18,7 @@ class Ops(FastEnum):
 
   # BUFFER references bound storage; ALLOC declares unbound global storage; EXTERN is storage from outside an exported function
   BUFFER = auto(); ALLOC = auto(); EXTERN = auto()
+  DEVICE = auto()
 
   # ** 2 -- non op uops **
 
