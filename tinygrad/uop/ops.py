@@ -836,6 +836,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @recursive_property
   def device(self) -> str|tuple[str, ...]|None:
     if self.op in GroupOp.Defines: return self.src[0]
+    if self.op is Ops.INDEX: return device.index(*self.src[1:1+device.ndim]) if (device:=self.src[0].device).ndim else device
     if self.op is Ops.DEVICE: return self
     if self.op is Ops.STAGE: return self.src[0].device if self.arg is None else self.arg.device
     if self.op is Ops.AFTER: return self.src[0].device
