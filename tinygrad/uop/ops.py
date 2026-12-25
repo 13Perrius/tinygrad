@@ -1176,22 +1176,24 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return ret.shrink_to(shape) if ret.shape != shape else ret
 
   @staticmethod
-  def alloc(shape:tuple[sint, ...], dtype:DType, slot:int|None = None, device=None, addrspace:AddrSpace=AddrSpace.GLOBAL,
-            spec:BufferSpec|None=None, bind_on_realize:bool=False, name:str|None=None):
-    if dtype in dtypes.weaks: raise RuntimeError(f"cannot create param for weak dtype {dtype}")
+  def storage(shape:tuple[sint, ...], dtype:DType, device, arg, op) -> UOp:
     device = device if isinstance(device, UOp) else UOp.mesh(shape=(), arg=device)
     shard = UOp.from_shape(storage_shape(shape[device.ndim:]))
+    return UOp(op, src=(device, shard), arg=arg).view_as(shape)
+
+  @staticmethod
+  def alloc(shape:tuple[sint, ...], dtype:DType, slot:int|None = None, device=None, addrspace:AddrSpace=AddrSpace.GLOBAL,
+            spec:BufferSpec|None=None, bind_on_realize:bool=False, name:str|None=None):
+    if dtype in dtypes.weaks: raise RuntimeError(f"cannot allocate storage for weak dtype {dtype}")
     arg = ParamArg(next(UOp.unique_num) if slot is None else slot, dtype, addrspace=addrspace, spec=spec, bind_on_realize=bind_on_realize, name=name)
-    return UOp(Ops.ALLOC, src=(device, shard), arg=arg).view_as(shape)
+    return UOp.storage(shape, dtype, device, arg, Ops.ALLOC)
 
   @staticmethod
   def param(shape:tuple[sint, ...], dtype:DType, slot:int, device=None, addrspace=AddrSpace.GLOBAL,
             extern:bool=False, vmin_vmax:tuple[PyConst, PyConst]|None=None, volatile:bool=False, name:str|None=None):
-    device = device if isinstance(device, UOp) else UOp.mesh(shape=(), arg=device)
-    shard = UOp.from_shape(storage_shape(shape[device.ndim:]))
     arg = ParamArg(next(UOp.unique_num) if slot is None else slot, dtype, addrspace=addrspace, vmin_vmax=vmin_vmax, volatile=volatile, name=name)
     op = Ops.EXTERN if extern else Ops.PARAM
-    return UOp(op, src=(device, shard), arg=arg).view_as(shape)
+    return UOp.storage(shape, dtype, device, arg, op)
 
   extern = staticmethod(functools.partial(param, extern=True))
 
