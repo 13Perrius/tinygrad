@@ -354,7 +354,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       case Ops.BINARY: return (len(self.arg),)
       case Ops.BUFFER | Ops.ALLOC | Ops.EXTERN | Ops.PARAM | Ops.REFPARAM:
         if (img:=self.arg.image) is not None: return (img[0], img[1], 4)
-        return self.device.shape+self.shard.as_shape
+        return self.device.shape+self.shard.as_shape if not self.is_variable else ()
       case Ops.DEVICE: return self.src[0].as_shape
       case Ops.PYLITERAL: return None
       case Ops.STAGE: return tuple(r.vmax+1 for r in self.src[1:])+self.src[0].shape
@@ -835,7 +835,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return ret.after(ret.store(src.cast(ret.dtype)))
   @recursive_property
   def device(self) -> str|tuple[str, ...]|None:
-    if self.op in GroupOp.Defines: return self.src[0]
+    if self.op in GroupOp.Defines: return self.src[0] if not self.is_variable else None
     if self.op is Ops.INDEX: return device.index(*self.src[1:1+device.ndim]) if (device:=self.src[0].device).ndim else device
     if self.op is Ops.DEVICE: return self
     if self.op is Ops.STAGE: return self.src[0].device if self.arg is None else self.arg.device
@@ -965,8 +965,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return UOp(Ops.PARAM, src=(UOp(Ops.STACK),), arg=ParamArg(-1, dtype, name=name, vmin_vmax=(min_val, max_val), addrspace=AddrSpace.ALU))
   @property
   def is_variable(self) -> bool:
-    # a Variable is a scalar ALU PARAM (or EXTERN) that carries a value range
-    return self.op in {Ops.PARAM, Ops.EXTERN} and self.arg.vmin_vmax is not None and self.arg.addrspace is AddrSpace.ALU and self._shape == ()
+    # a Variable is a scalar ALU PARAM (or EXTERN) 
+    return self.op in {Ops.PARAM, Ops.EXTERN} and self.arg.addrspace is AddrSpace.ALU
   @property
   def is_bound_var(self) -> bool:
     # a bound Variable is a Variable with the val payload set
@@ -996,8 +996,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     for x in self.backward_slice_with_self:
       if x.op in {Ops.PARAM, Ops.EXTERN} and x.addrspace is AddrSpace.ALU:
         ret.add(x.unbound() if x.is_variable else x)
-      elif x.op is Ops.RANGE and x.axis_type is AxisType.DEVICE:
-        ret.add(UOp.variable("_device_num", 0, x.vmax, dtype=x.dtype))
     return sorted(ret, key=lambda v: (v.arg.name or "", v.arg.slot))
 
   @staticmethod
@@ -1194,6 +1192,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
             extern:bool=False, vmin_vmax:tuple[PyConst, PyConst]|None=None, volatile:bool=False, name:str|None=None):
     arg = ParamArg(next(UOp.unique_num) if slot is None else slot, dtype, addrspace=addrspace, vmin_vmax=vmin_vmax, volatile=volatile, name=name)
     op = Ops.EXTERN if extern else Ops.PARAM
+    if addrspace is AddrSpace.ALU: return UOp(Ops.PARAM, arg=arg)
     return UOp.storage(shape, dtype, device, arg, op)
 
   extern = staticmethod(functools.partial(param, extern=True))
