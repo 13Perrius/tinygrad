@@ -1230,6 +1230,12 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def lift_args(self, free:set[UOp]) -> UOp:
     """the CALL's body reads these from the enclosing scope: each becomes a PARAM at a new slot and its value an arg after the others."""
     return self.replace(src=(self.body.parametricize(free, start=len(self.src)-1), *self.src[1:], *free))
+  def compress_args(self) -> UOp:
+    used = sorted([p for p in self.body.toposort() if p.op is Ops.PARAM], key=lambda p:p.arg.slot)
+    args = [self.src[1+p.arg.slot] for p in used if p.arg.slot >= 0]
+    # Rewrite children first: a PARAM's device can itself contain other PARAMs.
+    body = graph_rewrite(self.body, pm_compress_args, ctx={p.arg:i for i,p in enumerate(used)}, walk=True)
+    return self.replace(src=(body, *args))
   @staticmethod
   def call_with_outputs(values:tuple[UOp, ...], *srcs:UOp, grad_fxn:Callable|None=None,
                         precompile:bool=False, precompile_backward:bool=False,
@@ -1867,6 +1873,9 @@ def graph_rewrite(sink:UOp, pm:PatternMatcher, ctx=None, bottom_up=False, name=N
 def sint_to_uop(x:sint, dtype=dtypes.weakint) -> UOp: return UOp.const(x, dtype)
 
 _substitute = PatternMatcher([(UPat(tuple(Ops), name="x"), lambda ctx,x: ctx.get(x,None))])
+pm_compress_args = PatternMatcher([
+  (UPat(Ops.PARAM, name="p"), lambda ctx,p: p.replace(arg=replace(p.arg, slot=ctx[p.arg]))),
+])
 pm_resolve_params = PatternMatcher([(UPat(Ops.PARAM, name="p"), lambda ctx,p: ctx[p.arg.slot] if p.arg.slot >= 0 else None)])
 # flatten LINEAR-in-LINEAR: any nested LINEAR child gets inlined into its parent's src
 pm_flatten_linear = PatternMatcher([

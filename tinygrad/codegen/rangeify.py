@@ -66,16 +66,14 @@ def storage_boundary(x:UOp) -> bool:
   if x.op is Ops.STAGE: return x.arg is not None and x.arg.addrspace is AddrSpace.GLOBAL and not x.arg.removable
   return x.has_buffer_identity(after_ok=True)
 
-def call_arg(x:UOp) -> bool:
-  if x.op is Ops.RANGE: return x.axis_type is AxisType.DEVICE
-  return storage_boundary(x) or ((p:=x.without_after).op in {Ops.PARAM,Ops.EXTERN} and p.arg.addrspace is AddrSpace.ALU)
+def call_arg(x:UOp) -> bool: return storage_boundary(x) or ((p:=x.without_after).op in {Ops.PARAM,Ops.EXTERN} and p.arg.addrspace is AddrSpace.ALU)
 
 def count_uses(tsink:UOp) -> dict[UOp, UOp]:
   uses: dict[UOp, UOp] = {tsink:tsink}
   stages: dict[UOp, UOp] = {}
   for x in reversed(tsink.toposort()):
     if (use:=uses[x]) is SENTINEL and x.op in GroupOp.Elementwise|{Ops.REDUCE,Ops.SHRINK} and not x.is_virtual:
-      stages.setdefault(x, x.stage(arg=StageOpts(device=x.device or tsink.device, removable=True)))
+      stages.setdefault(x, x.stage(arg=StageOpts(device=x.device if x.device is not None else tsink.device, removable=True)))
     # A kernel, a movement op, or a REDUCE are all distinct uses. If a uop receives >1 distinct use, it gets staged.
     if x in stages or storage_boundary(x) or x.op is Ops.CALL or x.op in GroupOp.Movement|{Ops.REDUCE} and use is not SENTINEL: use = x
     for s in x.src:
@@ -88,10 +86,10 @@ pm_insert_stages = PatternMatcher([
 ])
 
 def split_graph(src:UOp, device=None) -> UOp:
-  src_ranges = [r for r in src.ranges if r.axis_type is not AxisType.DEVICE]
-  rngs = new_ranges(tuple(r.src[0] for r in src_ranges))
-  st = src.substitute(dict(zip(src_ranges, rngs)), extra_pm=pm_gate_ranges).stage(*rngs, arg=StageOpts(src.device or device))
-  return st.index(*src_ranges)
+  rngs = new_ranges(tuple(r.src[0] for r in src.ranges))
+  arg = StageOpts(src.device if src.device is not None else device)
+  st = src.substitute(dict(zip(src.ranges, rngs)), extra_pm=pm_gate_ranges).stage(*rngs, arg=arg)
+  return st.index(*src.ranges)
 
 def buffer_limit(d:str|tuple[str, ...]|None) -> int: return MAX_KERNEL_BUFFERS.value or {'WEBGPU':8}.get(str(to_tuple(d)[0]).split(":")[0], 0)
 
@@ -165,7 +163,8 @@ def split_kernel(s:UOp) -> UOp|None:
   rids = {arg:i for i,arg in enumerate(sorted(rargs, key=lambda arg: (arg[0], arg[1] < 0, abs(arg[1]))))}
   s = graph_rewrite(s, pm_kernel_ranges, bpm=pm_kernel_args, ctx=(ctx:=SplitCtx(rids)), walk=True, name="kernel")
   s = graph_rewrite(s, pm_lift_axes+pm_push_ranges, ctx=ctx, name="lift axes")
-  return s.end(*sorted([r for r in s.ranges if r.axis_type is not AxisType.DEVICE], key=lambda r: r.arg)).sink(arg=KernelInfo()).call(*ctx.args)
+  call = s.end(*sorted(s.ranges, key=lambda r: r.arg)).sink(arg=KernelInfo()).call(*ctx.args)
+  return call.compress_args()
 
 pm_split_kernels = PatternMatcher([(UPat((Ops.STORE, Ops.END), name="s"), lambda s: split_kernel(s.src[0] if s.op is Ops.END else s)),])
 
