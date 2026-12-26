@@ -136,17 +136,11 @@ pm_stage_to_store = PatternMatcher([
 class SplitCtx:
   rids: dict[tuple[AxisType, int], int]
   args: list[UOp] = field(default_factory=list)
-  # seen: set[UOp] = field(default_factory=set)
-  # lifted: dict[UOp, UOp] = field(default_factory=dict)
 
 def add_arg(ctx, x:UOp) -> UOp|None:
   if not call_arg(x): return None
   ctx.args.append(x)
   return x.param_like(slot=len(ctx.args)-1)
-
-  if not call_arg(x) or x in ctx.seen: return None
-  ctx.seen.add(param:=x.param_like(slot=len(ctx.args)-1))
-  return param
 
 def decompose_axis(ctx, ind, i, pj) -> UOp|None: 
   return None if not (ind.src[2:] and i.variables() and not i.ranges) else pj.index(i).index(*ind.src[2:])
@@ -154,30 +148,15 @@ def decompose_axis(ctx, ind, i, pj) -> UOp|None:
 def lift_axis(ctx, ind, i, pj) -> UOp|None:
   if not (i.variables() and not i.ranges): return None
   ctx.args.append(graph_rewrite(pj.index(i), pm_resolve_params, ctx=ctx.args, walk=True))
-  return ind.replace(src=(ind.src[:2])).param_like(slot=len(ctx.args)-1).index(*ind.src[2:])
+  param = ind.replace(src=(ind.src[:2])).param_like(slot=len(ctx.args)-1)
+  return param.index(*ind.src[2:]) 
 
-  if not (pj in ctx.seen and (ps:=i.variables()) and not i.ranges and all(p in ctx.seen for p in ps)): return None
-  if (prefix:=pj.index(i)) not in ctx.lifted:
-    ctx.args.append(graph_rewrite(prefix, pm_resolve_params, ctx=ctx.args, walk=True))
-    # A fully indexed scalar is a reshape of a one-element PARAM. Keep the PARAM in kernel scope.
-    ctx.lifted[prefix] = prefix.param_like(slot=len(ctx.args)-1).base
-    ctx.seen.add(ctx.lifted[prefix])
-  param = ctx.lifted[prefix]
-  return param.index(*ind.src[2:]) if len(ind.src) > 2 else param
-
-pm_kernel_ranges = PatternMatcher([
-  # (UPat(Ops.RANGE, name="r"), lambda ctx, r: r.replace(arg=(r.axis_type, ctx.rids[r.arg])) if r.arg in ctx.rids else None),
-  (UPat(Ops.RANGE, name="r"), lambda ctx, r: r.replace(arg=(r.axis_type, ctx.rids[r.arg]))),
-])
-
-pm_kernel_args = PatternMatcher([
-  (UPat(GroupOp.All, name="x"), add_arg),
-  # (UPat(Ops.PARAM, name="pj").index(UPat.var("i"), name="ind", allow_any_len=True), lift_axis),
-])
+pm_kernel_ranges = PatternMatcher([(UPat(Ops.RANGE, name="r"), lambda ctx, r: r.replace(arg=(r.axis_type, ctx.rids[r.arg])))])
+pm_kernel_args = PatternMatcher([(UPat(GroupOp.All, name="x"), add_arg)])
 
 pm_lift_axes = PatternMatcher([
   (UPat(Ops.PARAM, name="pj").index(UPat.var("i"), name="ind", allow_any_len=True), decompose_axis),
-  (UPat(Ops.PARAM, name="pj").index(UPat.var("i"), name="ind", allow_any_len=True), lift_axis),
+  (UPat(Ops.PARAM, name="pj").index(UPat.var("i"), name="ind"), lift_axis),
 ])
 
 def split_kernel(s:UOp) -> UOp|None:
