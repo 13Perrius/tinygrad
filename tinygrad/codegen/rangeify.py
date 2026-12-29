@@ -66,8 +66,6 @@ def storage_boundary(x:UOp) -> bool:
   if x.op is Ops.STAGE: return x.arg is not None and x.arg.addrspace is AddrSpace.GLOBAL and not x.arg.removable
   return x.has_buffer_identity(after_ok=True)
 
-def call_arg(x:UOp) -> bool: return storage_boundary(x) or ((p:=x.without_after).op in {Ops.PARAM,Ops.EXTERN} and p.arg.addrspace is AddrSpace.ALU)
-
 def count_uses(tsink:UOp) -> dict[UOp, UOp]:
   uses: dict[UOp, UOp] = {tsink:tsink}
   stages: dict[UOp, UOp] = {}
@@ -135,6 +133,10 @@ class SplitCtx:
   rids: dict[tuple[AxisType, int], int]
   args: list[UOp] = field(default_factory=list)
 
+def call_arg(x:UOp) -> bool:
+  if x.op is Ops.AFTER and (effect:=x.src[1]).op is Ops.SINK and isinstance(effect.arg, KernelInfo): return False
+  return x.without_after.op in GroupOp.Defines
+
 def add_arg(ctx, x:UOp) -> UOp|None:
   if not call_arg(x): return None
   ctx.args.append(x)
@@ -159,14 +161,20 @@ pm_lift_axes = PatternMatcher([
 
 def split_kernel(s:UOp) -> UOp|None:
   # Codegen prefers that ranges are ordered and renumbered according to creation order.  Initial ID < 0 => a RANGE inserted by rangeify.
-  rargs = [x.arg for x in s.toposort(gate=lambda x: not storage_boundary(x)) if x.op is Ops.RANGE]
+  rargs = [x.arg for x in s.toposort(gate=lambda x: not call_arg(x)) if x.op is Ops.RANGE]
   rids = {arg:i for i,arg in enumerate(sorted(rargs, key=lambda arg: (arg[0], arg[1] < 0, abs(arg[1]))))}
   s = graph_rewrite(s, pm_kernel_ranges, bpm=pm_kernel_args, ctx=(ctx:=SplitCtx(rids)), walk=True, name="kernel")
   s = graph_rewrite(s, pm_lift_axes+pm_push_ranges, ctx=ctx, name="lift axes")
   call = s.end(*sorted(s.ranges, key=lambda r: r.arg)).sink(arg=KernelInfo()).call(*ctx.args)
   return call.compress_args()
 
-pm_split_kernels = PatternMatcher([(UPat((Ops.STORE, Ops.END), name="s"), lambda s: split_kernel(s.src[0] if s.op is Ops.END else s)),])
+def gate_kernel(x:UOp) -> None: 
+  if isinstance(x.arg, KernelInfo): raise BottomUpGate()
+
+pm_split_kernels = PatternMatcher([
+  (UPat(Ops.SINK, name="x"), gate_kernel),
+  (UPat((Ops.STORE, Ops.END), name="s"), lambda s: split_kernel(s.src[0] if s.op is Ops.END else s)),
+])
 
 def remove_invariant_axes(ind, st, x):
   if not (st.arg is None or st.arg.removable): return None

@@ -1,6 +1,7 @@
 from dataclasses import replace
 from tinygrad.dtype import AddrSpace, dtypes, to_dtype
 from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, GroupOp, graph_rewrite, rewrite_group, identity_element, resolve_returned_after
+from tinygrad.uop.ops import KernelInfo
 from tinygrad.uop.movement import mop_cleanup
 from tinygrad.uop.symbolic import symbolic
 from tinygrad.helpers import prod, all_int, DEBUG, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, argsort, dedup
@@ -176,7 +177,8 @@ def materialize_cross_device_src(dest:UOp, src:UOp):
 
 pm_inline_calls = PatternMatcher([
   (UPat(Ops.CALL, name="c"), resolve_function),
-  (UPat(Ops.AFTER, src=(UPat(name="r"), UPat(Ops.SINK, name="t")), allow_any_len=True), resolve_returned_after),
+  (UPat(Ops.AFTER, src=(UPat(name="r"), UPat(Ops.SINK, name="t")), allow_any_len=True), 
+  lambda r, t: None if isinstance(t.arg, KernelInfo) else resolve_returned_after(r, t)),
 ])
 
 pm_disk_copy = PatternMatcher([

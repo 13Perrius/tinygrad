@@ -119,7 +119,7 @@ class GroupOp:
                       Ops.MSTACK, Ops.MSELECT, Ops.ALLREDUCE, Ops.SPECIAL, Ops.END, Ops.NEG, Ops.TRUNC} | Movement
 
   # ops that may have a side effect each time they run
-  Effect = {Ops.STORE, Ops.CALL, Ops.BARRIER}
+  Effect = {Ops.STORE, Ops.CALL, Ops.BARRIER, Ops.SINK}
 
   # BinaryOps that can be flipped
   Commutative = {Ops.ADD, Ops.MUL, Ops.MAX, Ops.CMPNE, Ops.CMPEQ, Ops.XOR, Ops.AND, Ops.OR}
