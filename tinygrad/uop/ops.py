@@ -1264,10 +1264,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     def mint(o:UOp, p:int) -> tuple[UOp, UOp]:
       # Declare output storage in the callee's shape, then bind its shape in the caller's scope.
       dev = o.device if o.device is not None else default_dev
-      axis = o.axis if isinstance(o.device, tuple) else None
-      buf = UOp.alloc(o.shard_shape, o.dtype, device=dev, axis=axis)
+      buf = UOp.alloc(o.shard_shape, o.dtype, device=dev)
       shp = tuple(graph_rewrite(s, pm_resolve_params, param_map, walk=True, name="resolve shape") if isinstance(s, UOp) else s for s in o.shard_shape)
-      return UOp.alloc(shp, o.dtype, slot=buf.buf_uop.arg.slot, device=dev, axis=axis), buf.param_like(p)
+      return UOp.alloc(shp, o.dtype, slot=buf.buf_uop.arg.slot, device=dev), buf.param_like(p)
     outputs = tuple(mint(o, p) for o, p in zip(values, pos))
     rets = tuple(r for r, _ in outputs)
     body = UOp.sink(*[p.store(v) for v, (_, p) in zip(values, outputs)])
