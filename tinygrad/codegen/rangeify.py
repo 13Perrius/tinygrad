@@ -142,8 +142,9 @@ def add_arg(ctx, x:UOp) -> UOp|None:
   ctx.args.append(x)
   return x.param_like(slot=len(ctx.args)-1)
 
-def decompose_axis(ctx, ind, i, pj) -> UOp|None: 
-  return None if not (ind.src[2:] and i.variables() and not i.ranges) else pj.index(i).index(*ind.src[2:])
+def decompose_device_axis(ctx, ind, i, pj) -> UOp|None: 
+  if not (pj.device.ndim and (ind.src[2:] or pj.op is Ops.AFTER) and i.variables() and not i.ranges): return None
+  return pj.src[0].index(i).after(*pj.src[1:]).index(*ind.src[2:]) if pj.op is Ops.AFTER else pj.index(i).index(*ind.src[2:])
 
 def lift_axis(ctx, ind, i, pj) -> UOp|None:
   if not (i.variables() and not i.ranges): return None
@@ -155,7 +156,8 @@ pm_kernel_ranges = PatternMatcher([(UPat(Ops.RANGE, name="r"), lambda ctx, r: r.
 pm_kernel_args = PatternMatcher([(UPat(GroupOp.All, name="x"), add_arg)])
 
 pm_lift_axes = PatternMatcher([
-  (UPat(Ops.PARAM, name="pj").index(UPat.var("i"), name="ind", allow_any_len=True), decompose_axis),
+  # Indexing into an AFTER along a device axis can also be decomposed.
+  (UPat((Ops.AFTER, Ops.PARAM), name="pj").index(UPat.var("i"), name="ind", allow_any_len=True), decompose_device_axis),
   (UPat(Ops.PARAM, name="pj").index(UPat.var("i"), name="ind"), lift_axis),
 ])
 
