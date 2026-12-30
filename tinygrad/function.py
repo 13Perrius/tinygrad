@@ -48,14 +48,14 @@ def function(fxn=None, *, precompile:bool=False, precompile_backward:bool=False,
     params = get_state_dict((args, kwargs), tensor_type=(Tensor, UOp)).values()
 
     # deduplicate input_uops, keeping the first occurrence index for each unique uop
-    call_uops: list[UOp] = dedup([u for t in params if (u:=t._uop).device is not None])
+    call_uops: list[UOp] = dedup(params)
 
     alloc_start = next(UOp.unique_num)
     with Context(ALLOW_DEVICE_USAGE=getenv("DEVICE_IN_FUNCTION_BUG", 0)):
       ret = fxn(*args, **kwargs)
-    if isinstance(ret, Tensor): ret = (ret,)
-    if isinstance(ret, tuple) and all(isinstance(x, Tensor) for x in ret):
-      uret = UOp.sink(*[x.uop for x in ret])
+    if isinstance(ret, UOp): ret = (ret,)
+    if isinstance(ret, tuple) and all(isinstance(x, UOp) for x in ret):
+      uret = UOp.sink(*[x for x in ret])
     else:
       raise RuntimeError(f"function return type {type(ret)} not supported")
 
@@ -76,8 +76,8 @@ def function(fxn=None, *, precompile:bool=False, precompile_backward:bool=False,
       print(f"function {uret.key.hex()[:8]} in {(time.perf_counter()-st)*1000:8.2f} ms: {name}")
 
     if len(uret.src) == 1 and (body:=uret.src[0]).op in OPAQUE_CALL_BODIES:
-      return Tensor(body.call(*call_uops, precompile=precompile, precompile_backward=precompile_backward))
+      return body.call(*call_uops, precompile=precompile, precompile_backward=precompile_backward)
     outs = UOp.call_with_outputs(uret.src, *call_uops, grad_fxn=grad_fxn,
                                precompile=precompile, precompile_backward=precompile_backward)
-    return tuple(Tensor(o) for o in outs) if len(outs) > 1 else Tensor(outs[0])
+    return outs if len(outs) > 1 else outs[0]
   return call
