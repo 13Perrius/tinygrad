@@ -659,10 +659,6 @@ pm_schedule = PatternMatcher([
   (UPat(Ops.CALL, name="call"), lower_sink_to_linear),
 ])
 
-def assert_all_same_devices(ast:UOp):
-  devices = dedup([x.device for x in ast.toposort() if x.op is Ops.PARAM and x.device is not None])
-  if len(devices) >= 2: raise RuntimeError(f"all buffers must be on the same device: {devices}")
-
 def copy_kernel_to_store(ctx:UOp, dst:UOp, src:UOp, i:UOp, j:UOp, r:UOp|None=None):
   # dst[r+a] = src[r+b] for every r in range(n) is a bulk STORE from src[b:b+n] into dst[a:a+n], indexed in PARAM dtype
   n, a, b = (1, i, j) if r is None else (r.src[0].arg, i-r, j-r)
@@ -690,8 +686,6 @@ pm_copy_kernel = PatternMatcher([
 pm_copy_from_store = PatternMatcher([
   # simplify copy kernels
   (UPat(Ops.CALL, src=(UPat(Ops.SINK, name="ast"), UPat.var("dst"), UPat.var("src")), name="call"), simplify_copy_kernel),
-  # if it wasn't copy, it currently can't be cross device
-  (UPat(Ops.CALL, src=(UPat(Ops.SINK, name="ast"),), allow_any_len=True), assert_all_same_devices),
 ])
 
 def contiguous_mops_to_view(ctx:tuple[dict[UOp, int], set[UOp]]|None, c:UOp, src:UOp):
