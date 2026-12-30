@@ -48,7 +48,7 @@ def function(fxn=None, *, precompile:bool=False, precompile_backward:bool=False,
     params = get_state_dict((args, kwargs), tensor_type=(Tensor, UOp)).values()
 
     # deduplicate input_uops, keeping the first occurrence index for each unique uop
-    call_uops: list[UOp] = dedup(params)
+    call_uops: list[UOp] = dedup([p.base for p in params])
 
     alloc_start = next(UOp.unique_num)
     with Context(ALLOW_DEVICE_USAGE=getenv("DEVICE_IN_FUNCTION_BUG", 0)):

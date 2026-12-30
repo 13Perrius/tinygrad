@@ -1268,7 +1268,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       shp = tuple(graph_rewrite(s, pm_resolve_params, param_map, walk=True, name="resolve shape") if isinstance(s, UOp) else s for s in o.shard_shape)
       return UOp.alloc(shp, o.dtype, slot=buf.buf_uop.arg.slot, device=dev), buf.param_like(p)
     outputs = tuple(mint(o, p) for o, p in zip(values, pos))
-    rets = tuple(r for r, _ in outputs)
+    rets = tuple(r.base for r, _ in outputs)
     body = UOp.sink(*[p.store(v) for v, (_, p) in zip(values, outputs)])
     out = iter(rets)
     args = [next(out) if x is None else x if precompile else x for x in param_map]
