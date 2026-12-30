@@ -512,6 +512,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def group(*srcs:UOp|None):  # pylint: disable=no-self-argument
     if len(srcs) == 1 and isinstance(srcs[0], UOp): return srcs[0]
     return UOp(Ops.STACK).after(*[x for x in srcs if x is not None])
+  def kernel(*srcs:UOp|None, **kwargs): return UOp.sink(*srcs, **kwargs).replace(arg=KernelInfo())
   @property
   def body(self) -> UOp:
     """the body of a CALL: the program, copy or function reference being called (its first src)"""
@@ -851,7 +852,10 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       if x.device is not None: return x.device
     return None
   @property
-  def shard(self) -> UOp|None: return self.src[1] if self.op in GroupOp.Defines else None
+  def device_name(self) -> str: return self.device.arg
+  @property
+  def shard(self) -> UOp|None: 
+    return self.src[1] if self.op in GroupOp.Defines else None
   @property
   def is_virtual(self) -> bool:
     # NOTE: no device means no place to store, weak means no width to store. neither can back a buffer as-is
