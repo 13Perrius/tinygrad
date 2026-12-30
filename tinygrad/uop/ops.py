@@ -46,7 +46,8 @@ class ParamArg:
               ("volatile", False), ("image", None), ("bind_on_realize", False), ("val", None), ("spec", None))
     args = [repr(self.slot), repr(self.dtype)] + [f"{k}={v!r}" for k,default in fields if (v:=getattr(self, k)) != default]
     if self.buffer is not None:
-      args.append(f"buffer=UOp.new_buffer({self.device!r}, {self.buffer.nbytes // self.dtype.itemsize}, {self.dtype!r}, {self.slot}).buffer")
+      size = self.buffer.nbytes // self.dtype.itemsize
+      args.append(f"buffer=UOp.new_buffer(({size},), {self.dtype!r}, {self.buffer.device!r}, {self.slot}).buffer")
     return f"ParamArg({', '.join(args)})"
 
 @dataclass(frozen=True)
@@ -790,38 +791,37 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # BUFFER/ALLOC/COPY carry a DEVICE range when targeting multiple devices
     return (UOp.range(len(device), 0, AxisType.DEVICE),) if isinstance(device, tuple) else ()
   @staticmethod
-  def _buffer(size:int, dtype:DType, slot:int, addrspace=AddrSpace.GLOBAL, device=None, buffer:Buffer|MultiBuffer|None=None,
-              name:str|None=None) -> UOp:
-    return UOp(Ops.BUFFER, src=(UOp.from_shape((size,)),)+UOp.device_range_src(device),
-               arg=ParamArg(slot, dtype, addrspace=addrspace, device=device, buffer=buffer, name=name))
-  @staticmethod
-  def new_buffer(device:str|tuple[str, ...], size:int, dtype:DType, num=None):
+  def new_buffer(shape:tuple[sint, ...], dtype:DType, device:UOp|str|tuple[str, ...], num=None) -> UOp:
     if dtype in dtypes.weaks: raise RuntimeError(f"cannot create storage for weak dtype {dtype}")
     assert dtype.itemsize > 0, f"not a storage dtype: {dtype}"
+    device = device if isinstance(device, UOp) else UOp.mesh((), device)
+    size, = storage_shape(shape[device.ndim:])
     assert isinstance(size, int), f"new_buffer size must be a concrete int, got {size}"
     slot = next(UOp.unique_num) if num is None else num
     from tinygrad.device import Buffer, MultiBuffer
-    buf = MultiBuffer(device, size * dtype.itemsize) if isinstance(device, tuple) else Buffer(device, size * dtype.itemsize)
-    return UOp._buffer(size, dtype, slot, device=device, buffer=buf)
+    device_name = device.arg
+    if device.ndim: device_name = tuple(f"{device_name}:{i}" for i in range(device.max_numel()))
+    buf = MultiBuffer(device_name, size * dtype.itemsize) if isinstance(device_name, tuple) else Buffer(device_name, size * dtype.itemsize)
+    return UOp._buffer(size, dtype, slot, device=device, buffer=buf).view_as(shape)
   @staticmethod
-  def from_buffer(opaque:Buffer|MultiBuffer, dtype:DType, device:str|tuple[str, ...]|None=None):
+  def from_buffer(opaque:Buffer|MultiBuffer, dtype:DType, device:UOp|str|tuple[str, ...]|None=None):
     if dtype in dtypes.weaks: raise RuntimeError(f"cannot create storage for weak dtype {dtype}")
     assert dtype.itemsize > 0, f"not a storage dtype: {dtype}"
     assert opaque.nbytes % dtype.itemsize == 0, f"{opaque.nbytes} bytes is not divisible by {dtype.itemsize} for {dtype}"
     # Both storage identity and interpretation are part of the UOp key.
-    return UOp._buffer(opaque.nbytes // dtype.itemsize, dtype, -id(opaque), device=device or opaque.device, buffer=opaque)
+    return UOp._buffer(opaque.nbytes // dtype.itemsize, dtype, -id(opaque), device=opaque.device if device is None else device, buffer=opaque)
   def empty_like(self, dtype:DTypeLike|None=None, device:str|tuple[str, ...]|None=None) -> UOp:
     device = canonicalize_device(self.device if device is None else device)
     axis = self.axis if isinstance(device, tuple) else None
     return UOp.empty(self.shape, dtype=self.commit_dtype() if dtype is None else dtype, device=device, axis=axis)
   @staticmethod
   def _frompy(x:list|tuple|bytes, dtype:DType) -> UOp:
-    if isinstance(x, bytes): ret, data = UOp.new_buffer("PYTHON", len(x)//dtype.itemsize, dtype), x
+    if isinstance(x, bytes): ret, data = UOp.new_buffer((len(x)//dtype.itemsize,), dtype, device="PYTHON"), x
     else:
       # bfloat16 and fp8 have no struct format, so pack a float32 buffer and cast
       bdtype = dtypes.float32 if dtype in [dtypes.bfloat16, *dtypes.fp8s] else dtype
       assert bdtype.fmt is not None, f"{bdtype=} has None fmt"
-      ret = UOp.new_buffer("PYTHON", prod(shape:=get_shape(x)), bdtype).reshape(shape)
+      ret = UOp.new_buffer(shape:=get_shape(x), bdtype, device="PYTHON")
       data = struct.pack(f"{prod(shape)}{bdtype.fmt}", *[truncate[bdtype](bdtype.const(xi)) for xi in fully_flatten(x)])
     if not data: ret.buffer.allocate(memoryview(bytearray()))
     else: (buf:=ret.buffer.ensure_allocated()).allocator._copyin(buf._buf, memoryview(data))
@@ -1200,6 +1200,14 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return UOp.storage(shape, dtype, device, arg, op)
 
   extern = staticmethod(functools.partial(param, extern=True))
+
+  def as_extern(self, slot:int) -> UOp: return self.replace(op=Ops.EXTERN, arg=replace(self.arg, slot=slot, buffer=None, name=None, val=None))
+
+  @staticmethod
+  def _buffer(size:int, dtype:DType, slot:int, addrspace=AddrSpace.GLOBAL, device=None, buffer:Buffer|MultiBuffer|None=None,
+              name:str|None=None) -> UOp:
+    arg = ParamArg(slot, dtype, addrspace=addrspace, buffer=buffer, name=name)
+    return UOp.storage((device.shape if isinstance(device, UOp) else ())+(size,), dtype, device, arg, Ops.BUFFER)
 
   def param_like(self, slot:int) -> UOp:
     kwargs = {'shape':self.shape, 'dtype':self.dtype, 'slot':slot, 'device':self.device, 'addrspace':self.addrspace}

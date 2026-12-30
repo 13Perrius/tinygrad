@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, cast, ParamSpec, TypeVar, TYPE_CHECKING
 if TYPE_CHECKING: import numpy
 from tinygrad.dtype import DType, DTypeLike, dtypes, ConstType, least_upper_dtype, to_dtype, _from_np_dtype, _to_np_dtype, PyConst, AddrSpace
-from tinygrad.helpers import all_int, getenv, fetch, PROFILE, TracingKey, is_numpy_ndarray, prod, canonicalize_device_name, VALIDATE_WITH_CPU
+from tinygrad.helpers import all_int, getenv, fetch, PROFILE, TracingKey, is_numpy_ndarray, canonicalize_device_name, VALIDATE_WITH_CPU
 from tinygrad.helpers import Context, cpu_profile, disable_gc, VIZ, CAPTURING, is_disk_device, canonicalize_device
 from tinygrad.uop.ops import UOp, Ops, Variable, ConstLike, PatternMatcher, UPat, GroupOp, graph_rewrite, rewrite_group, pm_drop_after
 from tinygrad.uop.ops import KernelInfo, AxisType
@@ -74,10 +74,10 @@ def _tensor_holds(u:UOp) -> bool: return any((t:=tref()) is not None and t.uop i
 
 def _fromnp(x: 'numpy.ndarray') -> UOp:
   x = x.astype(x.dtype.newbyteorder("="), copy=False)
-  ret = UOp.new_buffer("NPY", x.size, _from_np_dtype(x.dtype))
+  ret = UOp.new_buffer(x.shape, _from_np_dtype(x.dtype), device="NPY")
   # fake realize
   ret.buffer.allocate(x)
-  return ret.reshape(x.shape)
+  return ret
 
 class Tensor(Mixin):
   """
@@ -122,7 +122,7 @@ class Tensor(Mixin):
         data = _fromnp(data.astype(npdtype) if _dtype is not None and (npdtype:=_to_np_dtype(_dtype)) is not None else data)
       elif isinstance(data, pathlib.Path):
         _dtype = _dtype or dtypes.uint8
-        data = UOp.new_buffer(f"DISK:{data.resolve()}", data.stat().st_size // _dtype.itemsize, _dtype)
+        data = UOp.new_buffer((data.stat().st_size // _dtype.itemsize,), _dtype, device=f"DISK:{data.resolve()}")
 
     # by this point, it has to be a UOp
     if not isinstance(data, UOp): raise RuntimeError(f"can't create Tensor from {data!r} with type {type(data)}")
@@ -209,7 +209,7 @@ class Tensor(Mixin):
     tensor_map:dict[UOp, UOp] = {}
     for x in sink.toposort():
       u = x.replace(src=tuple(tensor_map.get(s, s) for s in x.src))
-      if x.op is Ops.ALLOC and (x.arg.bind_on_realize or x in bases): u = UOp.new_buffer(x.device, x.max_numel(), x.dtype)
+      if x.op is Ops.ALLOC and (x.arg.bind_on_realize or x in bases): u = UOp.new_buffer(x.shape, x.dtype, device=x.device)
       elif x in bases and u.needs_storage():
         # unwrap the rebuilt output to the compute; a STAGE means a contiguous view was requested
         src, contiguous = u, False
@@ -220,7 +220,7 @@ class Tensor(Mixin):
         elif src.op is Ops.AFTER and (src.src[1].op is Ops.STORE or (not contiguous and src.storage_base.has_buffer_identity())): u = src
         elif contiguous and (view := contiguous_mops_to_view(None, u, src)) is not None: u = view
         else:  # allocate fresh storage and store the compute into it
-          buf = UOp.new_buffer(src.device, prod(src.max_shard_shape), src.dtype).reshape(src.max_shard_shape).shrink_to(src.shard_shape)
+          buf = UOp.new_buffer(src.shape, src.dtype, device=src.device)
           if isinstance(src.device, tuple) and src.axis is not None: buf = buf.unshard(src.axis)
           u = buf.after(buf.store(src))
       if u is not x: tensor_map[x] = u
