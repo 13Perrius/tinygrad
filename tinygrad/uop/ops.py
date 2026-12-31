@@ -798,7 +798,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     assert isinstance(size, int), f"new_buffer size must be a concrete int, got {size}"
     slot = next(UOp.unique_num) if num is None else num
     from tinygrad.device import Buffer, MultiBuffer
-    device_name = device.arg
+    device_name = device.device_name
     if device.ndim: device_name = tuple(f"{device_name}:{i}" for i in range(device.max_numel()))
     buf = MultiBuffer(device_name, size * dtype.itemsize) if isinstance(device_name, tuple) else Buffer(device_name, size * dtype.itemsize)
     return UOp._buffer(size, dtype, slot, device=device, buffer=buf).view_as(shape)
@@ -851,7 +851,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       if x.device is not None: return x.device
     return None
   @property
-  def device_name(self) -> str: return self.device.arg
+  def device_name(self) -> str:
+    device = self.device
+    return device.src[0].arg if device.op is Ops.INDEX else device.arg
   @property
   def shard(self) -> UOp|None: 
     return self.src[1] if self.op in GroupOp.Defines else None
@@ -1273,11 +1275,12 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # nothing has a device, so the call can't run on its own: it's inlined where its values are used
     if default_dev is None: precompile = precompile_backward = False
     def mint(o:UOp, p:int) -> tuple[UOp, UOp]:
-      # Declare output storage in the callee's shape, then bind its shape in the caller's scope.
+      # Declare output storage with the callee's shape and device, then bind them in the caller's scope.
       dev = o.device if o.device is not None else default_dev
       buf = UOp.alloc(o.shard_shape, o.dtype, device=dev)
       shp = tuple(graph_rewrite(s, pm_resolve_params, param_map, walk=True, name="resolve shape") if isinstance(s, UOp) else s for s in o.shard_shape)
-      return UOp.alloc(shp, o.dtype, slot=buf.buf_uop.arg.slot, device=dev), buf.param_like(p)
+      caller_device = graph_rewrite(dev, pm_resolve_params, param_map, walk=True, name="resolve device") if isinstance(dev, UOp) else dev
+      return UOp.alloc(shp, o.dtype, slot=buf.buf_uop.arg.slot, device=caller_device), buf.param_like(p)
     outputs = tuple(mint(o, p) for o, p in zip(values, pos))
     rets = tuple(r.base for r, _ in outputs)
     body = UOp.sink(*[p.store(v) for v, (_, p) in zip(values, outputs)])

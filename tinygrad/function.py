@@ -75,6 +75,5 @@ def function(fxn=None, *, precompile:bool=False, precompile_backward:bool=False,
     if DEBUG >= 2:
       print(f"function {uret.key.hex()[:8]} in {(time.perf_counter()-st)*1000:8.2f} ms: {name}")
 
-    return UOp.call_with_outputs(uret.src, *call_uops, grad_fxn=grad_fxn,
-                               precompile=precompile, precompile_backward=precompile_backward)
+    return UOp.call_with_outputs(uret.src, *call_uops, grad_fxn=grad_fxn, precompile=precompile, precompile_backward=precompile_backward)
   return call

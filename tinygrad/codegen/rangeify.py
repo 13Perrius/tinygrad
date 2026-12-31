@@ -134,15 +134,17 @@ class SplitCtx:
   args: list[UOp] = field(default_factory=list)
 
 def add_arg(ctx, x:UOp) -> UOp|None:
-  ctx.args.append(x)
+  ctx.args.append(x.replace(src=graph_rewrite(UOp.sink(*x.src), pm_resolve_params, ctx=ctx.args, walk=True).src))
   return x.param_like(slot=len(ctx.args)-1)
 
-def decompose_device_axis(ctx, ind, i, pj) -> UOp|None: 
-  if not (pj.device.ndim and (ind.src[2:] or pj.op is Ops.AFTER) and i.params() and not i.ranges): return None
+def caller_scoped(x:UOp) -> bool: return x.op_in_backward_slice_with_self(Ops.PARAM) and not (x.op_in_backward_slice_with_self(Ops.LOAD) or x.ranges)
+
+def decompose_device_axis(ctx, ind, i, pj) -> UOp|None:
+  if not (pj.device.ndim and (ind.src[2:] or pj.op is Ops.AFTER) and caller_scoped(i)): return None
   return pj.src[0].index(i).after(*pj.src[1:]).index(*ind.src[2:]) if pj.op is Ops.AFTER else pj.index(i).index(*ind.src[2:])
 
 def lift_axis(ctx, ind, i, pj) -> UOp|None:
-  if not (i.params() and not i.ranges): return None
+  if not caller_scoped(i): return None
   ctx.args.append(graph_rewrite(pj.index(i), pm_resolve_params, ctx=ctx.args, walk=True))
   param = ind.replace(src=(ind.src[:2])).param_like(slot=len(ctx.args)-1)
   return param.index(*ind.src[2:]) 
@@ -160,7 +162,7 @@ def split_kernel(s:UOp) -> UOp|None:
   # Codegen prefers that ranges are ordered and renumbered according to creation order.  Initial ID < 0 => a RANGE inserted by rangeify.
   rargs = [x.arg for x in s.toposort() if x.op is Ops.RANGE]
   rids = {arg:i for i,arg in enumerate(sorted(rargs, key=lambda arg: (arg[0], arg[1] < 0, abs(arg[1]))))}
-  s = graph_rewrite(s, pm_kernel_ranges, bpm=pm_kernel_args, ctx=(ctx:=SplitCtx(rids)), walk=True, name="kernel")
+  s = graph_rewrite(s, pm_kernel_ranges+pm_kernel_args, ctx=(ctx:=SplitCtx(rids)), walk=True, name="kernel")
   s = graph_rewrite(s, pm_lift_axes+pm_push_ranges, ctx=ctx, name="lift axes")
   call = s.end(*sorted(s.ranges, key=lambda r: r.arg)).sink(arg=KernelInfo()).call(*ctx.args)
   return call.compress_args()
