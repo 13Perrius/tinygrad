@@ -133,27 +133,22 @@ class SplitCtx:
   rids: dict[tuple[AxisType, int], int]
   args: list[UOp] = field(default_factory=list)
 
-def call_arg(x:UOp) -> bool:
-  if x.op is Ops.AFTER and (effect:=x.src[1]).op is Ops.SINK and isinstance(effect.arg, KernelInfo): return False
-  return x.without_after.op in GroupOp.Defines
-
 def add_arg(ctx, x:UOp) -> UOp|None:
-  if not call_arg(x): return None
   ctx.args.append(x)
   return x.param_like(slot=len(ctx.args)-1)
 
 def decompose_device_axis(ctx, ind, i, pj) -> UOp|None: 
-  if not (pj.device.ndim and (ind.src[2:] or pj.op is Ops.AFTER) and i.variables() and not i.ranges): return None
+  if not (pj.device.ndim and (ind.src[2:] or pj.op is Ops.AFTER) and i.params() and not i.ranges): return None
   return pj.src[0].index(i).after(*pj.src[1:]).index(*ind.src[2:]) if pj.op is Ops.AFTER else pj.index(i).index(*ind.src[2:])
 
 def lift_axis(ctx, ind, i, pj) -> UOp|None:
-  if not (i.variables() and not i.ranges): return None
+  if not (i.params() and not i.ranges): return None
   ctx.args.append(graph_rewrite(pj.index(i), pm_resolve_params, ctx=ctx.args, walk=True))
   param = ind.replace(src=(ind.src[:2])).param_like(slot=len(ctx.args)-1)
   return param.index(*ind.src[2:]) 
 
 pm_kernel_ranges = PatternMatcher([(UPat(Ops.RANGE, name="r"), lambda ctx, r: r.replace(arg=(r.axis_type, ctx.rids[r.arg])))])
-pm_kernel_args = PatternMatcher([(UPat(GroupOp.All, name="x"), add_arg)])
+pm_kernel_args = PatternMatcher([(UPat(GroupOp.Defines, name="x"), add_arg)])
 
 pm_lift_axes = PatternMatcher([
   # Indexing into an AFTER along a device axis can also be decomposed.
@@ -163,7 +158,7 @@ pm_lift_axes = PatternMatcher([
 
 def split_kernel(s:UOp) -> UOp|None:
   # Codegen prefers that ranges are ordered and renumbered according to creation order.  Initial ID < 0 => a RANGE inserted by rangeify.
-  rargs = [x.arg for x in s.toposort(gate=lambda x: not call_arg(x)) if x.op is Ops.RANGE]
+  rargs = [x.arg for x in s.toposort() if x.op is Ops.RANGE]
   rids = {arg:i for i,arg in enumerate(sorted(rargs, key=lambda arg: (arg[0], arg[1] < 0, abs(arg[1]))))}
   s = graph_rewrite(s, pm_kernel_ranges, bpm=pm_kernel_args, ctx=(ctx:=SplitCtx(rids)), walk=True, name="kernel")
   s = graph_rewrite(s, pm_lift_axes+pm_push_ranges, ctx=ctx, name="lift axes")
@@ -201,7 +196,8 @@ def get_kernel_graph(tsink:UOp) -> UOp:
 
   tsink = graph_rewrite(tsink, pm_count_buffers, ctx={}, walk=True, name="count buffers")
   tsink = graph_rewrite(tsink, pm_stage_to_store+pm_views+pm_push_ranges, ctx=next(UOp.unique_num), bottom_up=True, name="stage to store")
-  tsink = graph_rewrite(tsink, pm_split_kernels+pm_push_ranges, bottom_up=True, name="split kernels")
+  tsink = graph_rewrite(tsink, pm_split_kernels, bottom_up=True, walk=True, name="split kernels")
+  tsink = graph_rewrite(tsink, pm_push_ranges, bottom_up=True, name="push ranges in call args")
 
   if VIZ: graph_rewrite(tsink, PatternMatcher([]), name="View Kernel Graph")
   if SPEC: type_verify(tsink, spec_kernel_graph)

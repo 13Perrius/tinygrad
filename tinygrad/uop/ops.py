@@ -513,7 +513,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def group(*srcs:UOp|None):  # pylint: disable=no-self-argument
     if len(srcs) == 1 and isinstance(srcs[0], UOp): return srcs[0]
     return UOp(Ops.STACK).after(*[x for x in srcs if x is not None])
-  def kernel(*srcs:UOp|None, **kwargs): return UOp.sink(*srcs, **kwargs).replace(arg=KernelInfo())
   @property
   def body(self) -> UOp:
     """the body of a CALL: the program, copy or function reference being called (its first src)"""
@@ -995,13 +994,17 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def unbind_all(self) -> tuple[UOp, dict[Variable, int]]:
     bound = {x: x.unbound() for x in self.backward_slice_with_self if x.is_bound_var}
     return self.substitute(bound, walk=True), {v: x.arg.val for x, v in bound.items()}
+  def params(self) -> list[UOp]:
+    ret = set()
+    for x in self.toposort(gate=lambda x: x.op is not Ops.LOAD):
+      if x.op in {Ops.PARAM, Ops.EXTERN}: ret.add(x)
+    return sorted(ret, key=lambda v: (v.arg.name or "", v.arg.slot))
   def variables(self) -> list[Variable]:
     ret = set()
     for x in self.backward_slice_with_self:
       if x.op in {Ops.PARAM, Ops.EXTERN} and x.addrspace is AddrSpace.ALU:
         ret.add(x.unbound() if x.is_variable else x)
     return sorted(ret, key=lambda v: (v.arg.name or "", v.arg.slot))
-
   @staticmethod
   def template(name:str, vmin_vmax:tuple[PyConst, PyConst]|None=None, dtype:DType=dtypes.weakint) -> UOp:
     return UOp(Ops.PARAM, src=(UOp(Ops.STACK),), arg=ParamArg(-1, dtype, vmin_vmax=vmin_vmax, name=name, addrspace=AddrSpace.TEMPLATE))
@@ -1246,7 +1249,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     used = sorted([p for p in self.body.toposort() if p.op is Ops.PARAM], key=lambda p:p.arg.slot)
     args = [self.src[1+p.arg.slot] for p in used if p.arg.slot >= 0]
     # Rewrite children first: a PARAM's device can itself contain other PARAMs.
-    body = graph_rewrite(self.body, pm_compress_args, ctx={p.arg:i for i,p in enumerate(used)}, walk=True)
+    body = graph_rewrite(self.body, pm_compress_args, ctx={p.arg:i for i,p in enumerate(used)}, walk=True, name="compress args")
     return self.replace(src=(body, *args))
   @staticmethod
   def call_with_outputs(values:tuple[UOp, ...], *srcs:UOp, grad_fxn:Callable|None=None,
