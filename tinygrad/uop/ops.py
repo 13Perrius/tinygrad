@@ -1128,7 +1128,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # PAD adds zeros, as does a read with a masked coordinate
     if self.op is Ops.PAD or (self.op is Ops.INDEX and not all(c.get_valid() is UOp.const(True) for c in self.src[1:])):
       return min(self.src[0].vmin, 0), max(self.src[0].vmax, 0)
-    if self.op in GroupOp.Movement|{Ops.INDEX, Ops.STAGE, Ops.AFTER, Ops.DETACH, Ops.COPY, Ops.CONTIGUOUS_BACKWARD}: return self.src[0]._min_max
+    if self.op in GroupOp.Movement|{Ops.INDEX, Ops.LOAD, Ops.STAGE, Ops.AFTER, Ops.DETACH, Ops.COPY, Ops.CONTIGUOUS_BACKWARD}: return self.src[0]._min_max
     if self.op is Ops.CAST and dtypes.is_float(self.dtype): return rounded(self.dtype, *self.src[0]._min_max)
     if self.op is Ops.CAST and dtypes.is_int(self.dtype):
       smin, smax = (math.trunc(v) if math.isfinite(v) else v for v in self.src[0]._min_max)
