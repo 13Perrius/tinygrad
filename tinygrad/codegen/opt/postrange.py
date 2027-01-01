@@ -51,9 +51,9 @@ class Scheduler:
     if not self.ren.has_local: return
     red = self.reduce_ranges
     rngs = [r for s in self.ast.src if s.op is Ops.END for r in s.src[1:] if r.axis_type is AxisType.WEAK and r not in red]
-    # exclude any output ranges from global that don't appear in all STAGE
+    # A global axis replicates the whole kernel. Every stage and store must participate in it.
     for x in self.ast.backward_slice:
-      if x.op is Ops.STAGE:
+      if x.op in (Ops.STAGE, Ops.STORE):
         rngs = [r for r in rngs if r in x.ranges]
     self.ast = self.ast.substitute({r:r.replace(arg=(AxisType.GLOBAL,)+r.axis_id) for r in self.rngs if r in rngs})
 

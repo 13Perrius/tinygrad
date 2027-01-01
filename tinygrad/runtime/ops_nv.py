@@ -92,17 +92,18 @@ def qmd_t(ver:int) -> type[QMD]:
 
 @uopfunc
 def nv_submit(cmdbuf:UOp, ring:UOp, gpput:UOp, doorbell:UOp, put:UOp, token:UOp) -> UOp: # the ring gets a gpfifo entry for the cmdbuf
-  gpentry = cmdbuf.getaddr(cmdbuf.device) + UOp.const((cmdbuf.max_numel() // 4 << 42) | (1 << 41), dtypes.uint64)
+  gpentry = cmdbuf.getaddr() + UOp.const((cmdbuf.max_numel() // 4 << 42) | (1 << 41), dtypes.uint64)
   p, n = put.index(0).load(), ring.max_numel()
   written = UOp.barrier(ring.index((p % n).cast(dtypes.int)).store(gpentry), put.index(0).store(p + 1))
   queued = UOp.barrier(gpput.after(written).index(0).store(((p + 1) % n).cast(dtypes.uint32)))
   return doorbell.after(queued).index(0).store(token).sink()
 
 def nv_queue_submit(s:UOp, renderer:type[QueueRenderer]) -> UOp:
-  dev, queue = (q:=s.without_after.src[1]).device, q.arg.name
+  dev, queue = (q:=s.without_after.src[1]).device_name, q.arg.name
   bufs = (("ring", (GPFIFO_ENTRIES,), dtypes.u64, dev), ("gpput", (1,), dtypes.u32, dev), ("doorbell", (1,), dtypes.u32, dev),
           ("put_value", (1,), dtypes.u64, host_of(dev)), ("token", (), dtypes.u32, None))
-  return nv_submit(assemble(s, renderer), *[UOp.extern(sz, dt, d, to_name(dev, n, queue)) for n, sz, dt, d in bufs])
+  args = [UOp.extern(sz, dt, 0, d, name=to_name(dev, n, queue), addrspace=AddrSpace.GLOBAL if sz else AddrSpace.ALU) for n, sz, dt, d in bufs]
+  return nv_submit(assemble(s, renderer), *args)
 
 def nv_host_sem(addr:UOp, value:UOp, **flags:str) -> list[sint]:
   return nvm(0, nv_gpu.NVC56F_SEM_ADDR_LO, addr, value.ccast(dtypes.uint64), nv_flags("NVC56F_SEM_EXECUTE", payload_size="64bit", **flags))
@@ -138,17 +139,18 @@ def nv_qmd(devs:tuple[str, ...], call:UOp, data:NVProgramData, lib:UOp) -> QMD:
   return qmd
 
 class NVComputeRenderer(QueueRenderer):
+  nested_alignment = 256  # QMD pointers omit the low 8 bits, even when a pointer table precedes the QMD
   isel_matcher = PatternMatcher([
     (UPat(Ops.BARRIER, arg="system"), lambda: nvm(1, nv_gpu.NVC6C0_INVALIDATE_SHADER_CACHES_NO_WFI,
       nv_flags("NVC6C0_INVALIDATE_SHADER_CACHES_NO_WFI", instruction="true", global_data="true", constant="true"))),
   ]) + pm_nv_host
 
   def select(self, q:UOp, lines:tuple[UOp, ...]) -> list[UOp|int]:
-    devs, t = (q.device,), Device.target_for(q.device)
+    devs, t = (q.device_name,), Device.target_for(q.device_name)
     progs = {u: nv_build_program(u.body, devs) for u in lines if u.op is Ops.CALL and u.body.op is Ops.PROGRAM}
     slm = max([data.slm for data, _ in progs.values()], default=0)
     lmem_per_tpc = round_up(round_up(slm * 32, 0x200) * t.get("warps_per_sm", 0) * t.get("sm_per_tpc", 0), 0x8000)
-    lmem = UOp.extern((lmem_per_tpc * t.get("tpc_per_gpc", 0) * t.get("gpcs", 0),), dtypes.uint8, q.device, "local_mem")
+    lmem = UOp.extern((lmem_per_tpc * t.get("tpc_per_gpc", 0) * t.get("gpcs", 0),), dtypes.uint8, 0, q.device_name, name="local_mem")
     setup = nvm(1, nv_gpu.NVC6C0_SET_SHADER_LOCAL_MEMORY_A, *hilo(lmem.getaddr(devs)))
     setup += nvm(1, nv_gpu.NVC6C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A, *data64(lmem_per_tpc), 0xff)
 
@@ -208,7 +210,7 @@ def nv_encdec(ctx:tuple[str, ...], call:UOp, ast:UOp) -> list[sint]:
   intra_unk_off = round_up(intra_top_off, 0x10000) + (64 << 10)
   intra_unk_size = (2 << 20) if sm_version_for(ctx[0]) >= 0xa00 else 0
   sizes = {"vid_coloc": coloc_sz, "vid_filter": round_up(intra_unk_off + intra_unk_size, 2 << 20), "vid_stat": 0x1000}
-  coloc, filt, stat = [(UOp.extern((sz,), dtypes.uint8, ctx[0], n).getaddr(ctx) >> 8).cast(dtypes.uint32) for n, sz in sizes.items()]
+  coloc, filt, stat = [(UOp.extern((sz,), dtypes.uint8, 0, ctx[0], name=n).getaddr(ctx) >> 8).cast(dtypes.uint32) for n, sz in sizes.items()]
 
   words = nvm(4, nv_gpu.NVC9B0_SET_APPLICATION_ID, nv_gpu.NVC9B0_SET_APPLICATION_ID_ID_HEVC)
   words += nvm(4, nv_gpu.NVC9B0_SET_CONTROL_PARAMS, nv_flags("NVC9B0_SET_CONTROL_PARAMS", codec_type="hevc", testrun_env="prod_run", gptimer_on=1,

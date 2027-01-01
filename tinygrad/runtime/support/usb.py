@@ -260,9 +260,9 @@ def usb_patch(link:UOp, addr:UOp, val:UOp, slot:UOp) -> UOp: # poke only on chan
 # *****************
 # 3. lower
 
-def is_host(b:UOp) -> bool: return any(d.split(":")[0] not in HCQ_DEVS for d in to_tuple(b.device))
+def is_host(b:UOp) -> bool: return any(d.split(":")[0] not in HCQ_DEVS for d in to_tuple(b.device_name))
 def is_remote(b:UOp) -> bool:
-  return (p:=b.storage_base).op in (Ops.PARAM, Ops.ALLOC, Ops.EXTERN) and p.device is not None and is_iface_usb(p.device)
+  return (p:=b.storage_base).op in (Ops.PARAM, Ops.ALLOC, Ops.EXTERN) and p.device_name is not None and is_iface_usb(p.device_name)
 def usb_addr(b:UOp, idx:UOp, dt:DType) -> UOp: return b.getaddr("CPU") + (idx * dt.itemsize).cast(dtypes.uint64) # byte address of b[idx]
 def usb_deps(b:UOp) -> tuple[UOp, ...]: # deps through views
   return (b.src[1:] if b.op is Ops.AFTER else ()) + (usb_deps(b.src[0]) if b.op in (Ops.BITCAST, Ops.SHRINK, Ops.AFTER) else ())
@@ -396,13 +396,13 @@ def usb_copy_kernel(dev:str, cin:bool) -> UOp:
 
 def usb_copy(dst:UOp, src:UOp) -> UOp|None:
   vram, host = (dst, src) if (cin:=is_host(src)) else (src, dst)
-  if is_host(dst) == cin or not is_iface_usb(dev:=vram.device): return None
+  if is_host(dst) == cin or not is_iface_usb(dev:=vram.device_name): return None
   return usb_copy_kernel(dev, cin).call(vram.bitcast(dtypes.uint8), sram:=usb_sram(dev), sram.bitcast(dtypes.uint32) if cin else usb_go(dev),
     usb_cq(dev), usb_fence(dev), UOp.const(host.nbytes(), dtypes.uint64), zero:=UOp.const(0, dtypes.uint64), zero, host)
 
 def usb_copy_rewriter(s:UOp) -> UOp|None:
   call, lin = s.without_after, s.without_after.body
-  if not is_iface_usb(dev:=call.src[1].device) or not (copies:=[c for c in lin.src if is_staged(c, dev)]): return None
+  if not is_iface_usb(dev:=call.src[1].device_name) or not (copies:=[c for c in lin.src if is_staged(c, dev)]): return None
 
   # a run: one direction, one table
   runs, nums, n = list[tuple[bool, int, UOp, int]](), list[tuple[int, int]](), 0

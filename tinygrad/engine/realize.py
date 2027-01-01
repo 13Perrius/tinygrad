@@ -20,7 +20,7 @@ def get_call_kernels(call:UOp) -> list[tuple[str, tuple|None]]:
     return kernels + [(d, (name, estimates, key, bufs, io)) for d,name,estimates,_,key,bufs,io in call.arg.hcq.kernels]
   ast = call.body
   if ast.op is Ops.NATIVE and ast.arg.code == "validate": return []
-  return [(d, None) for d in to_tuple(call.device if ast.op is Ops.STORE else get_call_arg_uops(call)[0].device)]
+  return [(d, None) for d in to_tuple(call.physical_device)]
 
 # **************** Stat ****************
 
@@ -105,7 +105,7 @@ def exec_copy(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
 
 def exec_kernel(ctx:ExecContext, call:UOp, ast:UOp, device:str|None=None) -> list[float|None]:
   if device is None:
-    device = to_tuple(get_call_arg_uops(call)[0].device)[0]
+    device = to_tuple(call.physical_device)[0]
     if device.split(":")[0] in HOST_DEVS: Device[device].synchronize(ctx.timeout)
   prg_bufs = {i:_buffer(call.src[1+i], ctx.input_uops).ensure_allocated() for i in ast.arg.globals}
   rt = get_runtime(device, ast, cache=ctx.cache)
@@ -154,7 +154,7 @@ pm_exec = PatternMatcher([
 ])
 
 def devices_of(linear:UOp) -> list[str]:
-  return sorted({d for u in linear.toposort() if u.op in {Ops.BUFFER, Ops.PARAM, Ops.ALLOC, Ops.EXTERN} for d in to_tuple(u.device) if d is not None})
+  return sorted({d for u in linear.toposort() if u.op is Ops.DEVICE for d in to_tuple(u.physical_device) if d is not None})
 
 # **** link: allocs to buffers, addresses to consts
 
@@ -163,17 +163,17 @@ class LinkCtx: inputs:list[UOp]; refs:list[UOp] = field(default_factory=list) # 
 
 def bufferize_buf(ctx:LinkCtx, b:UOp) -> UOp:
   if b.arg.name is None: return UOp.new_buffer(b.shape, b.dtype, device=b.device)
-  dev, spec = Device[b.device], b.arg.spec or BufferSpec(cpu_access=True)
+  dev, spec = Device[b.device_name], b.arg.spec or BufferSpec(cpu_access=True)
   r = Buffer(dev.device, max(b.max_numel(), 1) * b.dtype.itemsize, options=spec, preallocate=True)
   return UOp.from_buffer(r, b.dtype, host_of())
 
 def resolve_extern(ctx:LinkCtx, b:UOp) -> UOp:
   if b.arg.name is None:
-    if (i:=b.arg.slot) >= len(ctx.inputs) or (a:=ctx.inputs[i]).as_extern(i) is not b:
+    if (i:=b.arg.slot) >= len(ctx.inputs) or (a:=ctx.inputs[i].mesh_storage).as_extern(i) is not b:
       raise RuntimeError(f"extern {i} must match its EXTERN, {b.dtype} {b.shape} on {b.device}, got {ctx.inputs[i:i+1] or 'nothing'}")
     return UOp.const(a.arg.val, b.dtype) if a.is_bound_var else a
 
-  if (owned:=Compiled.link_bufs.get(b.arg.name)) is None: owned = Compiled.link_bufs[to_name(b.device, b.arg.name)]
+  if (owned:=Compiled.link_bufs.get(b.arg.name)) is None: owned = Compiled.link_bufs[to_name(b.device_name, b.arg.name)]
   if callable(owned): owned = owned(b)
   return UOp.const(owned, b.dtype) if isinstance(owned, int) else UOp.from_buffer(owned, b.dtype, host_of())
 

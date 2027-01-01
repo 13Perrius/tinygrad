@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from enum import Enum, auto
 from tinygrad.uop import Ops, GroupOp
 from tinygrad.dtype import ConstType, dtypes, DType, DTypeLike, truncate, least_upper_dtype, least_upper_float, Invalid, AddrSpace
-from tinygrad.dtype import PyConst, InvalidType, bitcast
+from tinygrad.dtype import PyConst, InvalidType, bitcast, strong_dtype
 from tinygrad.helpers import ContextVar, all_int, prod, getenv, all_same, Context, partition, temp, unwrap, T, argfix, flatten
 from tinygrad.helpers import PROFILE, dedup, cdiv, cmod, floordiv, floormod, diskcache_put, to_function_name, cpu_profile, TracingKey
 from tinygrad.helpers import VIZ, SPEC, CAPTURE_PROCESS_REPLAY, DISALLOW_BROADCAST, get_shape, fully_flatten, to_tuple
@@ -355,6 +355,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       case Ops.BINARY: return (len(self.arg),)
       case Ops.BUFFER | Ops.ALLOC | Ops.EXTERN | Ops.PARAM | Ops.REFPARAM:
         if (img:=self.arg.image) is not None: return (img[0], img[1], 4)
+        if self.op is Ops.REFPARAM: return self.src[0].as_shape
         return self.device.shape+self.shard.as_shape if not self.is_variable else ()
       case Ops.DEVICE: return self.src[0].as_shape
       case Ops.PYLITERAL: return None
@@ -784,8 +785,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   unique_num = itertools.count(0)
 
   def getaddr(self, device=None) -> UOp:
-    if self.without_after.op not in GroupOp.Defines|{Ops.SHRINK, Ops.BITCAST, Ops.MSTACK, Ops.MSELECT, Ops.LINEAR}: return self
-    return UOp(Ops.GETADDR, src=(self,), arg=device or to_tuple(self.device)[0])
+    if self.without_after.op not in GroupOp.Defines|{Ops.SHRINK, Ops.BITCAST, Ops.MSTACK, Ops.MSELECT, Ops.INDEX, Ops.LINEAR}: return self
+    return UOp(Ops.GETADDR, src=(self,), arg=device or self.device_name)
   @staticmethod
   def device_range_src(device:str|tuple[str, ...]|None) -> tuple[UOp, ...]:
     # BUFFER/ALLOC/COPY carry a DEVICE range when targeting multiple devices
@@ -799,8 +800,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     assert isinstance(size, int), f"new_buffer size must be a concrete int, got {size}"
     slot = next(UOp.unique_num) if num is None else num
     from tinygrad.device import Buffer, MultiBuffer
-    device_name = device.device_name
-    if device.ndim: device_name = tuple(f"{device_name}:{i}" for i in range(device.max_numel()))
+    device_name = (device.src[0] if device.op is Ops.INDEX and device.ranges else device).physical_device
     buf = MultiBuffer(device_name, size * dtype.itemsize) if isinstance(device_name, tuple) else Buffer(device_name, size * dtype.itemsize)
     return UOp._buffer(size, dtype, slot, device=device, buffer=buf).view_as(shape)
   @staticmethod
@@ -835,9 +835,12 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     src = self if self.device is None or self.device == device else self.copy_to_device(device)
     return ret.after(ret.store(src.cast(ret.dtype)))
   @recursive_property
-  def device(self) -> str|tuple[str, ...]|None:
-    if self.op in GroupOp.Defines: return self.src[0] if not self.is_variable else None
-    if self.op is Ops.INDEX: return device.index(*self.src[1:1+device.ndim]) if (device:=self.src[0].device).ndim else device
+  def device(self) -> UOp|str|tuple[str, ...]|None:
+    if self.op is Ops.REFPARAM: return None
+    if self.op in GroupOp.Defines: return self.src[0] if self.src and not self.is_variable else None
+    if self.op is Ops.INDEX:
+      dev = self.src[0].device
+      return dev.index(*self.src[1:1+dev.ndim]) if isinstance(dev, UOp) and dev.ndim and len(self.src)>1 else dev
     if self.op is Ops.DEVICE: return self
     if self.op is Ops.STAGE: return self.src[0].device if self.arg is None else self.arg.device
     if self.op is Ops.AFTER: return self.src[0].device
@@ -848,15 +851,34 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op is Ops.COPY: return self.arg
     if self.op is Ops.ALLREDUCE: return self.arg[1]
     if self.op is Ops.CALL and self.body.op is Ops.STORE: return self.src[2].device # a copy pushes from its src
-    for x in self.src:
+    for x in (reversed(self.src[1:]) if self.op is Ops.CALL else self.src):
       if x.device is not None: return x.device
     return None
   @property
   def device_name(self) -> str:
     device = self.device
-    return device.src[0].arg if device.op is Ops.INDEX else device.arg
+    if not isinstance(device, UOp): return device
+    return device.src[0].device_name if device.op is Ops.INDEX else device.arg
+  @functools.cached_property
+  def physical_device(self) -> str|tuple[str, ...]:
+    """Concrete placement after binding the caller's mesh indices."""
+    if not isinstance(dev:=self.device, UOp): return dev
+    if dev.op is Ops.INDEX:
+      mesh, idx = dev.src
+      if mesh.ndim != 1: raise NotImplementedError("only one-dimensional mesh launches are supported")
+      return mesh.physical_device[int(idx)]
+    if dev.ndim: return tuple(canonicalize_device(f"{dev.arg}:{i}") for i in range(dev.max_numel()))
+    return dev.arg
+
   @property
-  def shard(self) -> UOp|None: 
+  def mesh_storage(self) -> UOp:
+    # A local output allocated on mesh[r] has a backing allocation on the entire mesh.
+    if isinstance(self.device, UOp) and self.device.op is Ops.INDEX and self.device.ranges:
+      return self.replace(src=(self.device.src[0], self.shard))
+    return self
+
+  @property
+  def shard(self) -> UOp|None:
     return self.src[1] if self.op in GroupOp.Defines else None
   @property
   def is_virtual(self) -> bool:
@@ -896,7 +918,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # CL 1.1 provides the clCreateSubBuffer API, but at the time of writing, relevant CL runtimes (rusticl, adreno, nvidia, amd) do not provide
     # reasonable values for CL_DEVICE_MEM_BASE_ADDR_ALIGN. cl_ext_buffer_device_address could potentially help, but this extension is not provided
     # by relevant CL runtimes at time of writing.
-    if (dev:=self.device) is not None and any(d.startswith(("WEBGPU", "CL")) for d in to_tuple(dev)): return None
+    if (dev:=self.device_name) is not None and any(d.startswith(("WEBGPU", "CL")) for d in to_tuple(dev)): return None
 
     rng = UOp.range(self.numel(), 0)
     out = graph_rewrite(self.flatten().index(rng), pm_mops+symbolic, name="contiguous_view_offset")
@@ -939,6 +961,10 @@ class UOp(Mixin, metaclass=UOpMetaClass):
         mbuf.bufs = [x.view(prod(self.max_shape) * self.dtype.itemsize, offset) for x in buf.bufs]
         return mbuf
       return buf.view(prod(self.max_shape) * self.dtype.itemsize, offset)
+    if self.op is Ops.INDEX and self.src[0].device.ndim == 1 and len(self.src) == 2:
+      ret = self.src[0].buffer
+      assert isinstance(ret, MultiBuffer)
+      return ret.bufs[int(self.src[1])]
     if self.op is Ops.MSELECT:
       ret = self.src[0].buffer
       assert isinstance(ret, MultiBuffer)
@@ -971,7 +997,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return UOp(Ops.PARAM, src=(UOp(Ops.STACK),), arg=ParamArg(-1, dtype, name=name, vmin_vmax=(min_val, max_val), addrspace=AddrSpace.ALU))
   @property
   def is_variable(self) -> bool:
-    # a Variable is a scalar ALU PARAM (or EXTERN) 
+    # a Variable is a scalar ALU PARAM (or EXTERN)
     return self.op in {Ops.PARAM, Ops.EXTERN} and self.arg.addrspace is AddrSpace.ALU
   @property
   def is_bound_var(self) -> bool:
@@ -1129,7 +1155,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # PAD adds zeros, as does a read with a masked coordinate
     if self.op is Ops.PAD or (self.op is Ops.INDEX and not all(c.get_valid() is UOp.const(True) for c in self.src[1:])):
       return min(self.src[0].vmin, 0), max(self.src[0].vmax, 0)
-    if self.op in GroupOp.Movement|{Ops.INDEX, Ops.LOAD, Ops.STAGE, Ops.AFTER, Ops.DETACH, Ops.COPY, Ops.CONTIGUOUS_BACKWARD}: return self.src[0]._min_max
+    if self.op in GroupOp.Movement|{Ops.INDEX, Ops.LOAD, Ops.STAGE, Ops.AFTER, Ops.DETACH, Ops.COPY, Ops.CONTIGUOUS_BACKWARD}:
+      return self.src[0]._min_max
     if self.op is Ops.CAST and dtypes.is_float(self.dtype): return rounded(self.dtype, *self.src[0]._min_max)
     if self.op is Ops.CAST and dtypes.is_int(self.dtype):
       smin, smax = (math.trunc(v) if math.isfinite(v) else v for v in self.src[0]._min_max)
@@ -1202,7 +1229,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
             extern:bool=False, vmin_vmax:tuple[PyConst, PyConst]|None=None, volatile:bool=False, name:str|None=None):
     arg = ParamArg(next(UOp.unique_num) if slot is None else slot, dtype, addrspace=addrspace, vmin_vmax=vmin_vmax, volatile=volatile, name=name)
     op = Ops.EXTERN if extern else Ops.PARAM
-    if addrspace is AddrSpace.ALU: return UOp(Ops.PARAM, arg=arg)
+    if addrspace is AddrSpace.ALU: return UOp(op, arg=arg)
     return UOp.storage(shape, dtype, device, arg, op)
 
   extern = staticmethod(functools.partial(param, extern=True))
@@ -1218,17 +1245,23 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def param_like(self, slot:int) -> UOp:
     kwargs = {'shape':self.shape, 'dtype':self.dtype, 'slot':slot, 'device':self.device, 'addrspace':self.addrspace}
     if self.addrspace is AddrSpace.ALU: kwargs |= {'vmin_vmax':(self.vmin, self.vmax)}
-    if (storage:=self.buf_uop).op in GroupOp.Defines: kwargs |= {'volatile':storage.arg.volatile} # A PARAM that binds a volatile uop is also volatile.
+    if (storage:=self.buf_uop).op in GroupOp.Defines: kwargs |= {'volatile':storage.arg.volatile}
     return UOp.param(**kwargs)
 
   @staticmethod
-  def placeholder(*args, **kwargs): pass
+  def placeholder(shape:tuple[int, ...], dtype:DType, slot:int|None=None, addrspace=AddrSpace.GLOBAL, name:str|None=None):
+    if slot is None: slot = next(UOp.unique_num)
+    if addrspace is AddrSpace.GLOBAL: return UOp.param(shape, strong_dtype(dtype), slot, name=name)
+    return UOp._buffer(prod(shape), strong_dtype(dtype), slot, addrspace, name=name).reshape(shape)
+
+  def alloc_like(self, slot:int|None=None, addrspace=AddrSpace.GLOBAL):
+    return UOp.alloc(self.max_shard_shape, self.dtype, slot, addrspace=addrspace)
 
   @staticmethod
   def native(code:Any, src:UOp|None=None, shape:tuple[sint, ...]|None=None, dtype:DType|None=None, fmt:bool=False) -> UOp:
     if shape is not None or dtype is not None:
       assert src is None, f"native either receives src or {dtype=} and {shape=}"
-      src = UOp.param(-1, dtype or dtypes.void, shape or ())
+      src = UOp.param(shape or (), dtype or dtypes.void, -1, addrspace=AddrSpace.ALU)
     return UOp(Ops.NATIVE, src=(src,) if src is not None else (), arg=NativeInfo(code, fmt))
 
   def call(self, *srcs:UOp, grad_fxn:Callable|None=None,
@@ -1242,14 +1275,14 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # an external C call is a CALL on a NATIVE body stating the (possibly void) return dtype, the callee
     # (a function pointer) in source, rendered as an indirect call
     return UOp(Ops.CALL, src=(self,)+srcs, arg=CallInfo(grad_fxn, precompile, precompile_backward, inline, hcq))
-  def parametricize(self, targets:set[UOp], start:int=0) -> UOp:
+  def parametricize(self, targets:Iterable[UOp], start:int=0) -> UOp:
     params = {u:u.param_like(start+i) for i,u in enumerate(targets)}
     return self.substitute(params, walk=True)
   def lift_args(self, free:set[UOp]) -> UOp:
     """the CALL's body reads these from the enclosing scope: each becomes a PARAM at a new slot and its value an arg after the others."""
     return self.replace(src=(self.body.parametricize(free, start=len(self.src)-1), *self.src[1:], *free))
-  def compress_args(self) -> UOp:
-    used = sorted([p for p in self.body.toposort() if p.op is Ops.PARAM], key=lambda p:p.arg.slot)
+  def compress_args(self, order:Callable[[UOp], tuple]|None=None) -> UOp:
+    used = sorted([p for p in self.body.toposort() if p.op is Ops.PARAM], key=lambda p:order(self.src[1+p.arg.slot]) if order else p.arg.slot)
     args = [self.src[1+p.arg.slot] for p in used if p.arg.slot >= 0]
     # Rewrite children first: a PARAM's device can itself contain other PARAMs.
     body = graph_rewrite(self.body, pm_compress_args, ctx={p.arg:i for i,p in enumerate(used)}, walk=True, name="compress args")
@@ -1264,8 +1297,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     output_pos gives the position of each output in the arg list (default: a block after the inputs), the inputs take
     the remaining positions in order; when it's given, input params must already be slotted at their final positions.
     output_pos must be strictly ascending: the body's stores and the call args pair positionally by values order"""
-    # the device defaults to the first device in the values or args, like srcs-based device resolution
-    default_dev = next((x.device for x in itertools.chain(values, srcs) if x.device is not None), None)
+    # Prefer the last output, falling back to the last placed input.
+    default_dev = next((x.device for x in reversed((*srcs, *values)) if x.device is not None), None)
     pos = tuple(range(len(srcs), len(srcs)+len(values))) if output_pos is None else output_pos
     assert len(pos) == len(values) and len(set(pos)) == len(pos), "output_pos must be one distinct position per output"
     assert all(a < b for a, b in zip(pos, pos[1:])), f"output_pos {output_pos} must be strictly ascending"
@@ -1293,9 +1326,10 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   # one-line convenience for the single-output case: self is the value
   def call_with_output(self, *srcs:UOp, **kwargs) -> UOp: return UOp.call_with_outputs((self,), *srcs, **kwargs)[0]
   def custom_kernel(*srcs:UOp, fxn:Callable, grad_fxn:Callable|None=None) -> list[UOp]:
-    placeholders = [s.replace(arg=replace(s.arg, slot=i, val=None)) if s.is_variable else UOp.placeholder_like(s, slot=i)
-                    for i,s in enumerate(srcs)]
-    kernel = fxn(*placeholders).call(*srcs, grad_fxn=grad_fxn)
+    params = [s.param_like(i) for i,s in enumerate(srcs)]
+    # A shard's placement may depend on a rank passed to this kernel.
+    scalars = {s:p for s,p in zip(srcs, params) if s.op is Ops.RANGE or s.is_variable}
+    kernel = fxn(*(p.substitute(scalars, walk=True) for p in params)).call(*srcs, grad_fxn=grad_fxn)
     return [s.after(kernel) for s in srcs]
 
   @functools.cached_property
@@ -1320,8 +1354,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
 def uopfunc(fn:Callable[..., UOp]) -> Callable[..., UOp]: # sugar for body.call(*args): uop args become params
   def param(i:int, n:str, a:UOp) -> UOp:
-    if a.addrspace in (None, AddrSpace.ALU): return UOp.param(i, a.commit_dtype(dtypes.int), name=n, addrspace=AddrSpace.ALU)
-    return UOp.param(i, a.dtype, 1 if a.op is Ops.INDEX else a.max_numel(), a.device, name=n, addrspace=a.addrspace)
+    if a.addrspace in (None, AddrSpace.ALU): return UOp.param((), a.commit_dtype(dtypes.int), i, name=n, addrspace=AddrSpace.ALU)
+    return UOp.param((1 if a.op is Ops.INDEX else a.max_numel(),), a.dtype, i, a.device, name=n, addrspace=a.addrspace)
   def outlined(*args, name:str|None=None, **kwargs) -> UOp:
     bound = inspect.signature(fn).bind(*args, **kwargs).arguments
     ins = {n: a for n, a in bound.items() if isinstance(a, UOp)}
@@ -1364,7 +1398,7 @@ class ProgramInfo:
     ins: list[int] = []
     global_size: list[sint] = [1, 1, 1]
     local_size: list[sint] = [1, 1, 1]
-    for u in sink.toposort():
+    for u in sink.toposort(gate_device):
       if u.op is Ops.PARAM: _params.append(u)
       if u.op is Ops.PARAM and u.addrspace != AddrSpace.ALU: _globals.append(u.arg.slot)
       if u.op in (Ops.STORE, Ops.LOAD) and (buf:=u.src[0].buf_uop).op is Ops.PARAM: (outs if u.op is Ops.STORE else ins).append(buf.arg.slot)
@@ -1921,6 +1955,11 @@ pm_renumber_slots = PatternMatcher([
   (UPat(Ops.RANGE, name="u"), lambda ctx, u: u.replace(arg=(u.axis_type, next(ctx))+u.axis_id[1:])),
   (UPat(Ops.BUFFER, name="u"), lambda ctx, u: u.replace(arg=replace(u.arg, slot=next(ctx))) if u.addrspace is AddrSpace.REG else None),
 ])
+
+def gate_device(x:UOp) -> bool:
+  # A mesh and its selectors describe placement. Keep ordinary indices and their dependencies.
+  while x.op is Ops.INDEX: x = x.src[0]
+  return x.op is not Ops.DEVICE
 
 def gate_kernel_sink(x:UOp) -> bool:
   if x.op is Ops.LINEAR: return False

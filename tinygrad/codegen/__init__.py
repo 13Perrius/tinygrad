@@ -3,7 +3,7 @@ from collections import deque
 import itertools, functools, time, inspect
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
-from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
+from tinygrad.helpers import all_same, argsort, partition, to_function_name, all_int, srccache_get, srccache_put, colored
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
 from tinygrad.helpers import MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE
 from tinygrad.uop.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, rewrite_group, KernelInfo, ProgramInfo, GroupOp, AxisType
@@ -27,11 +27,11 @@ from tinygrad.codegen.opt.postrange import apply_opts
 from tinygrad.codegen.late.gater import pm_move_gates_from_index
 from tinygrad.codegen.simplify import pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
 from tinygrad.codegen.multi import multi_pm
-from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
+from tinygrad.codegen.prepare import pm_mops, pm_views, expand_bitcast, forward_call_outputs, prepare_rangeify
 from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
 from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
 from tinygrad.codegen.late.coalesce import indexing_simplify, memory_coalescing, pm_simplify_add_image
-from tinygrad.codegen.rangeify import get_kernel_graph, _stack_select
+from tinygrad.codegen.rangeify import get_kernel_graph, pm_add_ranges, pm_push_ranges, _stack_select
 from tinygrad.codegen.memory import memory_plan_rewrite
 
 def do_number_param(ctx:tuple[int, dict[str, int]], x:UOp): # after the params, one slot per name
@@ -225,7 +225,15 @@ pm_add_loads = PatternMatcher([
   (UPat(Ops.INDEX, name="x"), lambda x: x.replace(src=(x.src[0], *map(maybe_load, x.src[1:])))),
 ])
 
-pm_lower_natives = PatternMatcher([
+def lower_mesh_index(buf:UOp, rank:UOp, offset:UOp):
+  # A device axis still indexed in the kernel dereferences a table of shard addresses.
+  if (p:=buf.without_after).op is not Ops.PARAM or p.is_variable or p.device.ndim != 1: return None
+  table = UOp.param(p.device.shape, dtypes.u64, p.arg.slot)
+  ptr = (table.after(*buf.src[1:]) if buf.op is Ops.AFTER else table).index(rank).load()
+  return UOp(Ops.REFPARAM, src=(p.shard, ptr), arg=p.arg).index(offset)
+
+pm_lower_kernel = PatternMatcher([
+  (UPat.var("buf").index(UPat.var("rank"), UPat.var("offset")), lower_mesh_index),
   (UPat(Ops.NATIVE, name="n", src=(UPat.var("x"),)), lambda n, x: n.arg.lower(x) if isinstance(n.arg, LowerInfo) else None),
 ])
 
@@ -288,11 +296,11 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   if DEBUG >= 5: print(render_uir(ast))
   if SPEC: type_verify(ast, spec_tensor)
 
-  # lower NATIVEs to CALLs with NATIVE bodies
-  sink = graph_rewrite(ast, pm_lower_natives, name="lower natives")
+  # Bind dynamic shard pointers and lower native instructions after scheduling.
+  sink = graph_rewrite(ast, pm_lower_kernel, name="lower kernel inputs")
 
   # resolve UNSHARDs (multi-device UNSHARDs are already resolved by the scheduler; this handles in-kernel shards, e.g. fragments)
-  sink = graph_rewrite(ast, multi_pm, name="multi_pm")
+  sink = graph_rewrite(sink, multi_pm, name="multi_pm")
 
   # preprocess
   sink = graph_rewrite(sink, pm_mops+pm_expand_value_bitcast, name="early movement ops", bottom_up=True)
@@ -460,9 +468,9 @@ pm_lower_calls = PatternMatcher([
 
 def pack_args(sink:UOp, params:tuple[UOp, ...]) -> UOp:
   sig = TinyELF.iter_sig(tuple((None, p.addrspace, p.dtype, ()) for p in params))
-  args = UOp.param(0, dtypes.uint8, len(params) * 8, name="args")
+  args = UOp.param((len(params) * 8,), dtypes.uint8, 0, name="args")
   loads = [args.bitcast(dt).index(UOp.cconst(off // dt.itemsize, dtypes.int)).load() for off, dt in sig]
-  reads = {p: v if p.addrspace is AddrSpace.ALU else UOp(Ops.REFPARAM, src=(p.src[0], v), arg=p.arg) for p, v in zip(params, loads)}
+  reads = {p: v if p.addrspace is AddrSpace.ALU else UOp(Ops.REFPARAM, src=(p.shard, v), arg=p.arg) for p, v in zip(params, loads)}
   return sink.substitute(reads, name="pack args")
 
 def do_linearize(ctx:Renderer, prg:UOp, sink:UOp) -> UOp:
@@ -636,9 +644,51 @@ schedule_config = (SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, IMAGE, DEFAULT_FLOA
                    MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE)
 # (body hash, schedule config) keys cache schedules; (what compiles, config) keys cache compiled LINEARs.
 schedule_cache: dict[bytes|tuple, UOp] = {}
+
+def caller_scoped(x:UOp) -> bool: return x.op_in_backward_slice_with_self(Ops.PARAM) and not (x.op_in_backward_slice_with_self(Ops.LOAD) or x.ranges)
+
+def decompose_device_axis(ind, i, pj) -> UOp|None:
+  if not (pj.device.ndim and (ind.src[2:] or pj.op is Ops.AFTER) and caller_scoped(i)): return None
+  return pj.src[0].index(i).after(*pj.src[1:]).index(*ind.src[2:]) if pj.op is Ops.AFTER else pj.index(i).index(*ind.src[2:])
+
+def lift_axis(ctx:list[UOp], ind, i, pj) -> UOp|None:
+  if not caller_scoped(i): return None
+  ctx.append(graph_rewrite(pj.index(i), pm_resolve_params, ctx=ctx, walk=True))
+  param = ind.replace(src=(ind.src[:2])).param_like(slot=len(ctx)-1)
+  return param.index(*ind.src[2:])
+
+pm_lift_axes = PatternMatcher([
+  # Indexing into an AFTER along a device axis can also be decomposed.
+  (UPat((Ops.AFTER, Ops.PARAM), name="pj").index(UPat.var("i"), name="ind", allow_any_len=True), decompose_device_axis),
+  (UPat(Ops.PARAM, name="pj").index(UPat.var("i"), name="ind"), lift_axis),
+])
+
+def compress_order(slots:dict[UOp, int], a:UOp) -> tuple[int, bool]:
+  # Preserve caller slot order through lifting. For a split output, pass its local shard last.
+  return (slots.get(a.buf_uop, -1), a.op is Ops.INDEX and a.src[1].op in {Ops.PARAM, Ops.RANGE})
+
+def rangeify_custom_kernel(call:UOp) -> UOp:
+  args = list(call.src[1:])
+  slots = {a.buf_uop:i for i,a in enumerate(args)}
+  body = call.body
+  if call.arg.precompile:
+    outputs = forward_call_outputs(body)
+    body = body.replace(src=tuple(e for o in outputs.src if o.op is Ops.AFTER for e in o.src[1:]))
+    allocs = [u for u in body.toposort() if u.op is Ops.ALLOC and u.addrspace is AddrSpace.GLOBAL]
+    body = body.parametricize(allocs, start=len(args))
+    args.extend(allocs)
+  body = graph_rewrite(body, pm_views+mop_cleanup, name="custom kernel views")
+  body = graph_rewrite(body, pm_add_ranges, walk=True, name="add custom kernel ranges")
+  body = graph_rewrite(body, pm_push_ranges, bottom_up=True, name="push custom kernel ranges")
+  body = graph_rewrite(body, symbolic, name="simplify custom kernel indices")
+  body = graph_rewrite(body, pm_lift_axes+pm_push_ranges, ctx=args, name="lift axes")
+  ret = call.replace(src=(body, *args)).compress_args(functools.partial(compress_order, slots))
+  return graph_rewrite(ret, pm_push_ranges, bottom_up=True, name="push ranges in custom kernel args")
+
 def lower_sink_to_linear(call:UOp) -> UOp|None:
   function = call.body
-  if function.op is not Ops.SINK or isinstance(function.arg, KernelInfo) or not call.arg.precompile: return None
+  if function.op is Ops.SINK and isinstance(function.arg, KernelInfo): return rangeify_custom_kernel(call)
+  elif function.op is not Ops.SINK or not call.arg.precompile: return None
   st = time.perf_counter()
   cache_key = function.key + repr([x.value for x in schedule_config]).encode()
   # SCACHE >= 2 also persists the cache to disk
@@ -728,7 +778,7 @@ pm_contiguous_views = PatternMatcher([
 def create_linear(fn:UOp) -> UOp:
   """an exported function (no runtime state) to the LINEAR of calls that runs it, on its EXTERNs, view args and ALLOCs"""
   call = fn.parametricize(fn.ranges).call(*fn.ranges, precompile=True).end(*fn.ranges)
-  linear_call = graph_rewrite(call, pm_schedule, name="schedule to linear", enter_calls=True)
+  linear_call = graph_rewrite(call, pm_schedule, name="schedule to linear", enter_calls=True, walk=True)
 
   # this recursively resolves the linear_call, storage stays unbound until link
   linear = graph_rewrite(linear_call, pm_resolve_linear_call, name="resolve linear call")

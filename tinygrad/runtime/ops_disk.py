@@ -116,7 +116,7 @@ def disk_read(file:UOp, srcs:UOp, counts:UOp, fd:UOp, rings:UOp, sqes:UOp) -> UO
 # 2. rewriter
 
 def is_disk_read(c:UOp) -> bool:
-  dev, src = [to_tuple(b.device)[0] for b in c.src[1:3]] if c.op is Ops.CALL and c.body.op is Ops.STORE else ("", "")
+  dev, src = [to_tuple(b.device_name)[0] for b in c.src[1:3]] if c.op is Ops.CALL and c.body.op is Ops.STORE else ("", "")
   return src.startswith("DISK:") and not src.startswith("DISK:shm:") and not dev.startswith("NULL") and bool(uring()) \
     and bool(Device.target_for(dev).get("copy", 1)) and not is_iface_usb(dev)
 

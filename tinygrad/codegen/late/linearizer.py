@@ -1,18 +1,18 @@
 import heapq
 from typing import Any
-from collections import defaultdict
-from tinygrad.uop.ops import PatternMatcher, UOp, Ops, UPat, multirange_str
+from tinygrad.uop.ops import PatternMatcher, UOp, Ops, UPat, gate_device, multirange_str
 from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import getenv, dedup
 
 def linearize(sink:UOp) -> list[UOp]:
   # this is a toposort with priority
-  out_degree:defaultdict[UOp, int] = defaultdict(int)
+  out_degree = dict.fromkeys(sink.toposort(gate_device), 0)
   priorities:dict[UOp, tuple[int, int, Any]] = {}
 
   # record priorities in toposort order to break ties in the stable sort
-  for u in sink.toposort():
-    for s in u.src_without_body: out_degree[s] += 1
+  for u in out_degree:
+    for s in u.src_without_body:
+      if s in out_degree: out_degree[s] += 1
 
     # simple priority override. this is all bottom up now, smaller numbers will be closer to the top
     extra = None
@@ -36,6 +36,7 @@ def linearize(sink:UOp) -> list[UOp]:
   while heap:
     newlst.append(u:=heapq.heappop(heap)[1])
     for v in u.src_without_body:
+      if v not in out_degree: continue
       out_degree[v] -= 1
       if out_degree[v] == 0: heapq.heappush(heap, (-nkey[v],v))
   newlst = newlst[::-1]

@@ -32,7 +32,7 @@ def get_call_outs_ins(call:UOp) -> tuple[tuple[int, ...], tuple[int, ...]]:
 
 def get_call_name(call:UOp, var_vals:dict[str, int]|None=None) -> str:
   def _uop_sz_to_str(uop:UOp) -> str: return size_to_str(sym_infer(prod(uop.shape) * uop.dtype.itemsize, var_vals or {}))
-  def _dev_str(uop:UOp) -> str: return ', '.join(d[:7] for d in to_tuple(uop.device))
+  def _dev_str(uop:UOp) -> str: return ', '.join(d[:7] for d in to_tuple(uop.device_name))
 
   ast, args = call.body, get_call_arg_uops(call)
   if ast.op is Ops.PROGRAM: return ast.src[0].arg.name
@@ -51,18 +51,19 @@ def estimate_uop(call:UOp) -> Estimates:
 def get_enqueue_dev(call:UOp) -> str|None:
   if call.op is not Ops.CALL or call.arg.hcq is not None: return None
   if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return None
-  if call.body.op is Ops.STORE and (d:=Device.canonicalize(to_tuple(call.device)[0])).split(":")[0] in HCQ_DEVS - UVM_DEVS: return d
-  dev = Device.canonicalize(to_tuple(get_call_arg_uops(call)[0].device)[0])
+  if call.body.op is Ops.STORE and (d:=Device.canonicalize(call.device_name)).split(":")[0] in HCQ_DEVS - UVM_DEVS: return d
+  dev = Device.canonicalize(call.src[1].device_name if call.body.op is Ops.STORE else call.device_name)
   return None if dev.split(":")[0] not in HCQ_DEVS or (call.body.op is Ops.STORE and dev.split(":")[0] in UVM_DEVS) else dev
 
 def unwrap_lane(v:UOp) -> tuple[UOp, int|None, int]: # look through views and a lane select to (base, lane, byte offset)
   sel, off = v.buffer_view
+  if sel.op is Ops.INDEX and sel.src[0].device.ndim: return sel.src[0], int(sel.src[1]), off
   if sel.op is not Ops.MSELECT: return sel, None, off
   return (inner:=sel.src[0].buffer_view)[0], sel.arg, off + inner[1]
 
 # **** commands
 
-def timeline(dev:str) -> UOp: return UOp.extern((2,), dtypes.u64, dev, "timeline")
+def timeline(dev:str) -> UOp: return UOp.extern((2,), dtypes.u64, 0, dev, name="timeline")
 def timeline_value(dev:str) -> UOp: return timeline(dev).index(1).load()
 
 def make_program(prg:UOp, size:int, device:str) -> UOp:
@@ -70,9 +71,9 @@ def make_program(prg:UOp, size:int, device:str) -> UOp:
   if PROFILE: Compiled.profile_events.append(ProfileProgramEvent(device, prg.src[0].arg.function_name, prg.src[3].arg, slot, prg.key))
   return UOp.alloc((size,), dtypes.u8, slot, device=device, name="program")
 
-def queue_param(dev:str, queue:str) -> UOp: return UOp.param(0, dtypes.u8, 1, dev, name=queue) # the queue instance: its device and name
+def queue_param(dev:str, queue:str) -> UOp: return UOp.param((1,), dtypes.u8, 0, dev, name=queue) # the queue instance: its device and name
 def make_submit(*cmds:UOp, q:UOp, deps:tuple[UOp, ...]) -> UOp: # a submit calls its commands on a queue, after deps
-  kind = to_name(Device.get_class(q.device).__name__[:-6], q.arg.name.split(":")[0], "submit") # nv_compute_submit: the backend matches the kind
+  kind = to_name(Device.get_class(q.device_name).__name__[:-6], q.arg.name.split(":")[0], "submit") # nv_compute_submit: the backend matches the kind
   return UOp.sink(*cmds, arg=KernelInfo(kind)).call(q).after(*deps)
 
 @uopfunc
@@ -102,7 +103,7 @@ def announce(slots:dict[str, UOp], num_queues:dict[str, int], dep:UOp) -> list[U
 def poll(buf:UOp, value:UOp) -> UOp:
   x = buf.after(loop:=UOp.loop(next(UOp.unique_num))).index(0).load()
   return x.backedge(loop, x < value)
-def copy_bytes(dst:UOp, src:UOp, n:int) -> UOp: return UOp.param(0, dtypes.u8, n).store(UOp.param(1, dtypes.u8, n)).call(dst, src)
+def copy_bytes(dst:UOp, src:UOp, n:int) -> UOp: return UOp.param((n,), dtypes.u8, 0).store(UOp.param((n,), dtypes.u8, 1)).call(dst, src)
 
 # **** patchers
 
@@ -130,8 +131,11 @@ def patch(buf:UOp, rows:Sequence[tuple[int|UOp, UOp]], blob:bytes|None=None) -> 
   return buf.after(*dep, *stores)
 
 def get_call_kernel_args(call:UOp, prg:UOp, devs:tuple[str, ...]) -> list[UOp]:
-  return [call.scalar_arg(p).ccast(p.dtype) if p.addrspace is AddrSpace.ALU else
-          call.src[1+p.arg.slot].getaddr(devs) for p in prg.kernel_params]
+  def address(b:UOp):
+    if not b.device.ndim: return b.getaddr(devs)
+    # The table lives alongside the packed kernel arguments and aliases the local shards.
+    return UOp(Ops.LINEAR, src=tuple(b.index(i).getaddr(devs) for i in range(b.device.max_numel())), arg="ptrs").getaddr(devs)
+  return [call.scalar_arg(p).ccast(p.dtype) if p.addrspace is AddrSpace.ALU else address(call.src[1+p.arg.slot]) for p in prg.kernel_params]
 
 def layout_args(args:Sequence[UOp|int], offset:int=0) -> list[tuple[int, UOp]]:
   words = [a if isinstance(a, UOp) else UOp.const(a, dtypes.u32) for a in args]
@@ -157,15 +161,15 @@ def cstruct(struct_t:type[Struct], **fields:UOp|int) -> UOp:
 # **** prep: unwrap multi, staging copies
 
 def unwrap_call(call:UOp) -> UOp|None:
-  if (n:=max([len(to_tuple(a.device)) for a in get_call_arg_uops(call)], default=1)) == 1: return None
+  if (n:=max([len(to_tuple(a.device_name)) for a in get_call_arg_uops(call)], default=1)) == 1: return None
   # each device gets its lane of the args, the device number is bound to it
   return UOp(Ops.LINEAR, src=tuple(call.replace(src=(call.body, *[a.bind(i) if a.is_variable and a.arg.name == "_device_num" else a.src[i]
-                                                                   if a.op is Ops.MSTACK else a.mselect(i) if len(to_tuple(a.device)) > 1
+                                                                   if a.op is Ops.MSTACK else a.mselect(i) if len(to_tuple(a.device_name)) > 1
                                                                    else a for a in call.src[1:]])) for i in range(n)))
 pm_unwrap_multi = PatternMatcher([(UPat(Ops.CALL, name="call"), unwrap_call)])
 
 def split_rdma(dst:UOp, src:UOp) -> UOp|None:
-  devs = [to_tuple(b.device)[0] for b in (dst, src)]
+  devs = [to_tuple(b.device_name)[0] for b in (dst, src)]
   if host_of(devs[0]) == host_of(devs[1]): return None # not 2 nodes
 
   if not all(Device.target_for(d).interface.endswith("PCI") for d in devs): return None
@@ -175,7 +179,7 @@ def split_rdma(dst:UOp, src:UOp) -> UOp|None:
   return UOp(Ops.LINEAR, src=(rdma_copy(src, unwrap(nics[1]), pair, False), rdma_copy(dst, unwrap(nics[0]), pair, True)))
 
 def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
-  devs = [Device.canonicalize(to_tuple(b.device)[0]) for b in (dst, src)]
+  devs = [Device.canonicalize(to_tuple(b.device_name)[0]) for b in (dst, src)]
   if any(d.startswith("RDMA") for d in devs): return None # over the nic
   if not (device:=get_enqueue_dev(call)): return None
 
@@ -188,11 +192,12 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
 
   for d in devs: Device.get_class(d)
   if (ret:=Compiled.pm_prep.rewrite(call)) is not None or t.get("copy", 1): return ret
-  # A kernel runs on its first buffer's device. For a push, slot 0 must be the source, not the destination.
+  # Place the launching buffer last, as in a scheduled kernel.
   push = device != devs[0]
-  args = (src, dst) if push else (dst, src)
-  out = UOp.param(1 if push else 0, dtypes.u8, dst.max_numel() * dst.dtype.itemsize, device=device)
-  inp = UOp.param(0 if push else 1, dtypes.u8, sz:=src.max_numel() * src.dtype.itemsize, device=device)
+  args = (dst, src) if push else (src, dst)
+  sz = src.max_numel() * src.dtype.itemsize
+  out = UOp.param((sz,), dtypes.u8, 0 if push else 1, device=device)
+  inp = UOp.param((sz,), dtypes.u8, 1 if push else 0, device=device)
   ast = out.index(r:=UOp.range(sz, 0, AxisType.WEAK)).store(inp.index(r).load()).end(r).sink(arg=KernelInfo())
   return call.replace(src=(ast, *args))
 
@@ -233,9 +238,25 @@ def enqueue_batch(batch:list[tuple[UOp, str, str]]) -> UOp: # (call, device, que
     subs.append(make_submit(c, q=qs[dev, queue], deps=tuple(subs[t] for t in deps)))
   return UOp(Ops.LINEAR, src=tuple(subs))
 
+def enqueue_ranks(linear:UOp, r:UOp) -> UOp:
+  # Unroll the rank range into queue IR after compiling the shared kernel. Each call
+  # is one batch. Ranks synchronize within the kernel, HCQ fences between batches.
+  bindings = {b:b.mesh_storage.index(*b.device.src[1:]) for b in linear.toposort()
+              if b.op in (Ops.ALLOC, Ops.EXTERN) and b.mesh_storage is not b}
+  runs = []
+  for call in linear.substitute(bindings).src:
+    ranks = [call.substitute({r:UOp.const(i)}).simplify() for i in range(int(r.src[0]))]
+    devs = [c.physical_device for c in ranks]
+    if call.body.op is not Ops.PROGRAM or len(set(devs)) != len(ranks) or not all(isinstance(d, str) for d in devs):
+      raise ValueError("a rank launch requires one kernel per distinct device")
+    batch = UOp(Ops.LINEAR, src=tuple(make_submit(c, q=queue_param(d, "COMPUTE:0"), deps=()) for c,d in zip(ranks, devs)))
+    runs.append(UOp(Ops.LINEAR, src=(batch,)))
+  return linear.replace(src=tuple(runs))
+
 def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR of them stands where they were
+  if l.op is Ops.END and l.src[0].op is Ops.LINEAR: return enqueue_ranks(*l.src)
   copies = [c for c in l.src if c.op is Ops.CALL and c.body.op is Ops.STORE]
-  ring = sorted({Device.canonicalize(d) for c in copies for b in get_call_arg_uops(c) for d in to_tuple(b.device) if d.split(":")[0] in HCQ_DEVS})
+  ring = sorted({Device.canonicalize(b.device_name) for c in copies for b in get_call_arg_uops(c) if b.device_name.split(":")[0] in HCQ_DEVS})
   # TODO: handle max queue amt better
   num_copy = max(1, min(len(ring), 8 if {d.split(":")[0] for d in ring} == {"AMD"} else 1) if ALL2ALL >= 1 else 1)
   copy_of = {(dst, src): (i - j - 1) % len(ring) % num_copy for i, dst in enumerate(ring) for j, src in enumerate(ring)}
@@ -243,7 +264,7 @@ def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR
   def queue_for(c:UOp) -> str:
     if c.body.op is Ops.PROGRAM: return "COMPUTE:0"
     if c.body.op is Ops.NATIVE: return "ENCDEC:0"
-    return f"COPY:{copy_of.get((Device.canonicalize(to_tuple(c.src[1].device)[0]), Device.canonicalize(to_tuple(c.src[2].device)[0])), 0)}"
+    return f"COPY:{copy_of.get(tuple(Device.canonicalize(s.device_name) for s in c.src[1:3]), 0)}"
 
   srcs:list[UOp] = []
   for host, grp in itertools.groupby(((c, get_enqueue_dev(c)) for c in l.src), key=lambda e: e[1] and last_host(e[1])):
@@ -258,12 +279,12 @@ def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR
 
 def merge_batch(batch:UOp, profile:bool) -> UOp:
   subs, tag_of = [s.without_after for s in batch.src], {s: tag for tag, s in enumerate(batch.src)}
-  calls, queue_of = [s.body.src[0] for s in subs], [(s.src[1].device, s.src[1].arg.name) for s in subs]
+  calls, queue_of = [s.body.src[0] for s in subs], [(s.src[1].device_name, s.src[1].arg.name) for s in subs]
   deps = [[tag_of[d] for d in s.src[1:]] if s.op is Ops.AFTER else [] for s in batch.src]
 
   # the other devices whose memory a call touches: a usb gpu can't reach host memory
   reach = {dev: HCQ_DEVS if is_iface_usb(dev) else HCQ_DEVS | HOST_DEVS for dev, _ in dedup(queue_of)}
-  arg_devs = [{Device.canonicalize(x) for b in get_call_arg_uops(c) for x in to_tuple(b.device)} for c in calls]
+  arg_devs = [{Device.canonicalize(x) for b in get_call_arg_uops(c) for x in to_tuple(b.physical_device)} for c in calls]
   touched = [{x for x in xs if x.split(":")[0] in reach[dev]} - {dev} for xs, (dev, _) in zip(arg_devs, queue_of)]
 
   # queues and devices in first-use order, a call's own device then the peers it touches: a peer may have no queue of its own
@@ -347,8 +368,9 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
 # **** 3. encode
 
 class QueueRenderer(Renderer):
+  nested_alignment = 128
   isel_matcher: PatternMatcher
-  def ctx(self, q:UOp) -> Any: return (q.device,)
+  def ctx(self, q:UOp) -> Any: return (q.device_name,)
   def select_line(self, u:UOp, ctx:Any) -> list[UOp|int]:
     if (words:=self.isel_matcher.rewrite(u, ctx)) is not None: return words
     if u.op in {Ops.PARAM, Ops.BARRIER}: return [] # nothing to start or flush
@@ -387,8 +409,8 @@ def loopify_patches(patches:Sequence[tuple[int, UOp]]) -> list[tuple[int|UOp, UO
 def assemble(s:UOp, renderer:type[QueueRenderer], device:str|None=None) -> UOp:
   # submit(lines) -> patched cmdbuf
   q, lines, deps = s.without_after.src[1], s.without_after.body.src, s.src[1:]
-  blob, patches = encode_words(renderer(Device.target_for(q.device)).select(q, lines))
-  cmdbuf = UOp.alloc((len(blob),), dtypes.u8, device=device or q.device, name=to_name("cmdbuf", q.arg.name)).after(*deps)
+  blob, patches = encode_words(renderer(Device.target_for(q.device_name)).select(q, lines))
+  cmdbuf = UOp.alloc((len(blob),), dtypes.u8, device=device or q.device_name, name=to_name("cmdbuf", q.arg.name)).after(*deps)
   stream = patch(cmdbuf, loopify_patches(patches), blob)
 
   # nested linears (like kernargs) merge into a buffer, patched before the stream
@@ -397,14 +419,14 @@ def assemble(s:UOp, renderer:type[QueueRenderer], device:str|None=None) -> UOp:
 
   nested, nested_patches, spans = bytearray(), list[tuple[int, UOp]](), dict[UOp, tuple[int, int]]()
   for lin in lins:
-    nested += bytes(-len(nested) % 128) # each is 128 aligned in the buffer
+    nested += bytes(-len(nested) % renderer.nested_alignment)
     lin_blob, lin_patches = encode_words(lin.src)
     spans[lin] = (len(nested), len(nested) + len(lin_blob))
     nested_patches += [(len(nested) + o, w) for o, w in lin_patches]
     nested += lin_blob
 
   # a nested linear is its view of the buffer
-  buf = UOp.alloc((len(nested),), dtypes.u8, device=q.device, name=to_name(lins[0].arg, q.arg.name))
+  buf = UOp.alloc((len(nested),), dtypes.u8, device=q.device_name, name=to_name(lins[0].arg, q.arg.name))
   views = {lin: buf.shrink(((start, end),)) for lin, (start, end) in spans.items()}
   return stream.after(patch(buf.after(*deps), loopify_patches(nested_patches), bytes(nested))).substitute(views)
 
@@ -428,14 +450,14 @@ pm_lift_deps = PatternMatcher([
 
 def _needs_arg(u:UOp, root:bool) -> bool:
   if u.op in (Ops.BUFFER, Ops.ALLOC, Ops.EXTERN): return u.addrspace is AddrSpace.GLOBAL or u.is_variable
-  # every Variable is an arg, the root also takes the inputs
-  return u.op is Ops.PARAM and (u.is_variable or root)
+  # Lift free variables, leave the outlined function's own scalar parameters in place.
+  return u.op is Ops.PARAM and (root or (u.is_variable and u.arg.slot == -1))
 
 def _param_for(u:UOp, slot:int) -> UOp:
   if u.op is Ops.GETADDR or u.is_variable:
-    return UOp.param(slot, u.commit_dtype(dtypes.i32), name=u.arg.name if u.is_variable else None, addrspace=AddrSpace.ALU).cast(u.dtype)
+    return UOp.param((), u.commit_dtype(dtypes.i32), slot, name=u.arg.name if u.is_variable else None, addrspace=AddrSpace.ALU).cast(u.dtype)
   name = f"{u.arg.name}_{slot}" if u.op in (Ops.ALLOC, Ops.EXTERN) and u.arg.name else None
-  return UOp.param(slot, u.dtype, u.max_numel(), host_of(), name=name)
+  return UOp.param((u.max_numel(),), u.dtype, slot, host_of(), name=name)
 
 def lift(call:UOp, root:bool=False) -> UOp: # callees are lifted already
   body, args = graph_rewrite(call.body, pm_lift_deps + pm_renumber_slots, init_ctx=itertools.count, walk=True, name="lift deps"), list(call.src[1:])
