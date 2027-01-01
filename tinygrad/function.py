@@ -1,7 +1,7 @@
 import functools, time
 from typing import TypeVar, Callable, overload
 from tinygrad.helpers import Context, dedup, getenv, DEBUG
-from tinygrad.uop.ops import UOp, Ops, GroupOp, graph_rewrite, PatternMatcher, UPat, OPAQUE_CALL_BODIES
+from tinygrad.uop.ops import UOp, Ops, GroupOp, graph_rewrite, PatternMatcher, UPat, KernelInfo
 from tinygrad.tensor import Tensor
 from tinygrad.nn.state import get_state_dict
 
@@ -55,7 +55,7 @@ def function(fxn=None, *, precompile:bool=False, precompile_backward:bool=False,
       ret = fxn(*args, **kwargs)
     if isinstance(ret, UOp): ret = (ret,)
     if isinstance(ret, tuple) and all(isinstance(x, UOp) for x in ret):
-      uret = UOp.sink(*[x for x in ret])
+      uret = UOp.sink(*ret)
     else:
       raise RuntimeError(f"function return type {type(ret)} not supported")
 
@@ -76,4 +76,16 @@ def function(fxn=None, *, precompile:bool=False, precompile_backward:bool=False,
       print(f"function {uret.key.hex()[:8]} in {(time.perf_counter()-st)*1000:8.2f} ms: {name}")
 
     return UOp.call_with_outputs(uret.src, *call_uops, grad_fxn=grad_fxn, precompile=precompile, precompile_backward=precompile_backward)
+  return call
+
+def kernel(fxn, grad_fxn=None, name=None):
+  info = KernelInfo() if name is None else KernelInfo(name=name)
+  construct_call = function(fxn, precompile=True, precompile_backward=True, allow_implicit=True, grad_fxn=grad_fxn)
+
+  @functools.wraps(fxn)
+  def call(*args, **kwargs):
+    outputs = construct_call(*args, **kwargs)
+    c = outputs[0].src[1]
+    c = c.replace(src=(c.body.replace(arg=info), *c.src[1:]))
+    return tuple(o.src[0].after(c).view_as(st.src[0].shape) for o,st in zip(outputs, c.body.src))
   return call
