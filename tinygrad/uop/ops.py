@@ -503,6 +503,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     num = next(ucount)
     # the trace must not retain the device Buffer: store a placeholder instead (the real one would pin memory and fail pickling)
     arg = replace(self.arg, buffer=cast("Buffer", object())) if isinstance(self.arg, ParamArg) and self.arg.buffer is not None else self.arg
+    if isinstance(arg, LowerInfo): arg = NativeInfo(f"lower {getattr(arg.lower, '__qualname__', type(arg.lower).__qualname__)} #{num}")
     uop_fields[num] = (self.op, tuple(s.trace_num for s in self.src), arg)
     return num
 
@@ -1384,6 +1385,10 @@ class NativeInfo:
   # renderer specific
   code: Any
   fmt: bool = False
+
+@dataclass(frozen=True)
+class LowerInfo:
+  lower: Callable[..., UOp]
 
 @dataclass(frozen=True)
 class CallInfo:
