@@ -172,12 +172,12 @@ def copy_to_anon_store(x:UOp, copy:UOp):
 
 def materialize_cross_device_src(dest:UOp, src:UOp):
   # cross-device copies must read a whole buffer (SDMA can't do offset copies)
-  if src.device is None or dest.device == src.device or src.has_buffer_identity(after_ok=True): return None
+  if src.device is None or dest.device_name == src.device_name or src.has_buffer_identity(after_ok=True): return None
   return dest.store(src.contiguous())
 
 pm_inline_calls = PatternMatcher([
   (UPat(Ops.CALL, name="c"), resolve_function),
-  (UPat(Ops.AFTER, src=(UPat(name="r"), UPat(Ops.SINK, name="t")), allow_any_len=True), 
+  (UPat(Ops.AFTER, src=(UPat(name="r"), UPat(Ops.SINK, name="t")), allow_any_len=True),
   lambda r, t: None if isinstance(t.arg, KernelInfo) else resolve_returned_after(r, t)),
 ])
 
