@@ -4,8 +4,7 @@ import numpy as np
 from tinygrad import Tensor, UOp, dtypes, kernel
 from tinygrad.device import Buffer
 from tinygrad.helpers import DEV
-from collective_ops import ring_allgather, ring_reducescatter
-from collective_matmuls import allgather_matmul, reducescatter_matmul
+from collectives import ring_allgather, ring_reducescatter, allgather_matmul, reducescatter_matmul
 
 D = 4
 mesh, rank = UOp.mesh((D,), "NV"), UOp.range(D, 0)
